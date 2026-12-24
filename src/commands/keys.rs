@@ -1,5 +1,5 @@
 use bytes::Bytes;
-use pgrx::prelude::*;
+use pgrx::datum::DatumWithOid;
 use pgrx::spi::{SpiClient, SpiResult};
 use std::collections::BTreeSet;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -46,10 +46,7 @@ pub fn is_non_string_expired(client: &SpiClient, db: i16, key: &str) -> SpiResul
     let table = client.select(
         "SELECT 1 FROM pg_redis_key_expiry WHERE db = $1 AND key = $2 AND expires_at <= NOW()",
         None,
-        Some(vec![
-            (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-            (PgBuiltInOids::TEXTOID.oid(), key.into_datum()),
-        ]),
+        &[DatumWithOid::from(db), DatumWithOid::from(key)],
     )?;
     Ok(!table.is_empty())
 }
@@ -73,10 +70,7 @@ fn delete_non_string_key(client: &mut SpiClient, db: i16, key: &str) -> SpiResul
         let res = client.update(
             &sql,
             None,
-            Some(vec![
-                (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-                (PgBuiltInOids::TEXTOID.oid(), key.into_datum()),
-            ]),
+            &[DatumWithOid::from(db), DatumWithOid::from(key)],
         )?;
         if !res.is_empty() {
             existed = true;
@@ -85,10 +79,7 @@ fn delete_non_string_key(client: &mut SpiClient, db: i16, key: &str) -> SpiResul
     client.update(
         "DELETE FROM pg_redis_key_expiry WHERE db = $1 AND key = $2",
         None,
-        Some(vec![
-            (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-            (PgBuiltInOids::TEXTOID.oid(), key.into_datum()),
-        ]),
+        &[DatumWithOid::from(db), DatumWithOid::from(key)],
     )?;
     Ok(existed)
 }
@@ -109,10 +100,7 @@ pub fn cleanup_expiry_if_empty(
     client.update(
         &sql,
         None,
-        Some(vec![
-            (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-            (PgBuiltInOids::TEXTOID.oid(), key.into_datum()),
-        ]),
+        &[DatumWithOid::from(db), DatumWithOid::from(key)],
     )?;
     Ok(())
 }
@@ -131,10 +119,7 @@ fn non_string_key_exists(client: &SpiClient, db: i16, key: &str) -> SpiResult<bo
                 OR EXISTS(SELECT 1 FROM pg_redis_streams WHERE db = $1 AND key = $2) \
             )",
             None,
-            Some(vec![
-                (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-                (PgBuiltInOids::TEXTOID.oid(), key.into_datum()),
-            ]),
+            &[DatumWithOid::from(db), DatumWithOid::from(key)],
         )?
         .first()
         .get_one::<bool>()?
@@ -162,10 +147,7 @@ pub fn cmd_del(
         let s_del = client.update(
             "DELETE FROM pg_redis_strings WHERE db = $1 AND key = $2 AND (expires_at IS NULL OR expires_at > NOW())",
             None,
-            Some(vec![
-                (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-                (PgBuiltInOids::TEXTOID.oid(), key.clone().into_datum()),
-            ]),
+            &[DatumWithOid::from(db), DatumWithOid::from(key.clone())],
         )?;
         if !s_del.is_empty() {
             existed = true;
@@ -174,10 +156,7 @@ pub fn cmd_del(
             client.update(
                 "DELETE FROM pg_redis_strings WHERE db = $1 AND key = $2",
                 None,
-                Some(vec![
-                    (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-                    (PgBuiltInOids::TEXTOID.oid(), key.clone().into_datum()),
-                ]),
+                &[DatumWithOid::from(db), DatumWithOid::from(key.clone())],
             )?;
         }
 
@@ -223,10 +202,7 @@ pub fn cmd_exists(client: &SpiClient, db: i16, args: &[Bytes]) -> SpiResult<Resp
                     ) \
                 )",
                 None,
-                Some(vec![
-                    (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-                    (PgBuiltInOids::TEXTOID.oid(), key.into_datum()),
-                ]),
+                &[DatumWithOid::from(db), DatumWithOid::from(key)],
             )?
             .first()
             .get_one::<bool>()?
@@ -257,9 +233,7 @@ fn parse_expire_flags(args: &[Bytes]) -> Result<ExpireFlags, RespValue> {
             "GT" => flags.gt = true,
             "LT" => flags.lt = true,
             _ => {
-                return Err(RespValue::err(format!(
-                    "ERR Unsupported option {opt}"
-                )));
+                return Err(RespValue::err(format!("ERR Unsupported option {opt}")));
             }
         }
     }
@@ -344,10 +318,7 @@ pub fn cmd_expire(
          FROM pg_redis_strings \
          WHERE db = $1 AND key = $2 AND (expires_at IS NULL OR expires_at > NOW())",
         None,
-        Some(vec![
-            (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-            (PgBuiltInOids::TEXTOID.oid(), key.clone().into_datum()),
-        ]),
+        &[DatumWithOid::from(db), DatumWithOid::from(key.clone())],
     )?;
 
     if !str_table.is_empty() {
@@ -360,10 +331,7 @@ pub fn cmd_expire(
             client.update(
                 "DELETE FROM pg_redis_strings WHERE db = $1 AND key = $2",
                 None,
-                Some(vec![
-                    (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-                    (PgBuiltInOids::TEXTOID.oid(), key.clone().into_datum()),
-                ]),
+                &[DatumWithOid::from(db), DatumWithOid::from(key.clone())],
             )?;
         } else {
             client.update(
@@ -371,11 +339,11 @@ pub fn cmd_expire(
                  SET expires_at = NOW() + ($3 * INTERVAL '1 millisecond') \
                  WHERE db = $1 AND key = $2",
                 None,
-                Some(vec![
-                    (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-                    (PgBuiltInOids::TEXTOID.oid(), key.clone().into_datum()),
-                    (PgBuiltInOids::INT8OID.oid(), ttl_ms.into_datum()),
-                ]),
+                &[
+                    DatumWithOid::from(db),
+                    DatumWithOid::from(key.clone()),
+                    DatumWithOid::from(ttl_ms),
+                ],
             )?;
         }
 
@@ -396,10 +364,7 @@ pub fn cmd_expire(
          FROM pg_redis_key_expiry \
          WHERE db = $1 AND key = $2 AND expires_at > NOW()",
         None,
-        Some(vec![
-            (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-            (PgBuiltInOids::TEXTOID.oid(), key.clone().into_datum()),
-        ]),
+        &[DatumWithOid::from(db), DatumWithOid::from(key.clone())],
     )?;
     let cur_rem_ms: Option<f64> = if exp_table.is_empty() {
         None
@@ -419,11 +384,11 @@ pub fn cmd_expire(
              VALUES ($1, $2, NOW() + ($3 * INTERVAL '1 millisecond')) \
              ON CONFLICT (db, key) DO UPDATE SET expires_at = EXCLUDED.expires_at",
             None,
-            Some(vec![
-                (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-                (PgBuiltInOids::TEXTOID.oid(), key.into_datum()),
-                (PgBuiltInOids::INT8OID.oid(), ttl_ms.into_datum()),
-            ]),
+            &[
+                DatumWithOid::from(db),
+                DatumWithOid::from(key),
+                DatumWithOid::from(ttl_ms),
+            ],
         )?;
     }
 
@@ -440,10 +405,7 @@ pub fn cmd_ttl(client: &SpiClient, db: i16, args: &[Bytes], millis: bool) -> Spi
          FROM pg_redis_strings \
          WHERE db = $1 AND key = $2 AND (expires_at IS NULL OR expires_at > NOW())",
         None,
-        Some(vec![
-            (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-            (PgBuiltInOids::TEXTOID.oid(), key.clone().into_datum()),
-        ]),
+        &[DatumWithOid::from(db), DatumWithOid::from(key.clone())],
     )?;
 
     if !table.is_empty() {
@@ -471,10 +433,7 @@ pub fn cmd_ttl(client: &SpiClient, db: i16, args: &[Bytes], millis: bool) -> Spi
          FROM pg_redis_key_expiry \
          WHERE db = $1 AND key = $2 AND expires_at > NOW()",
         None,
-        Some(vec![
-            (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-            (PgBuiltInOids::TEXTOID.oid(), key.into_datum()),
-        ]),
+        &[DatumWithOid::from(db), DatumWithOid::from(key)],
     )?;
 
     if exp_table.is_empty() {
@@ -509,10 +468,7 @@ pub fn cmd_expiretime(
          FROM pg_redis_strings \
          WHERE db = $1 AND key = $2 AND (expires_at IS NULL OR expires_at > NOW())",
         None,
-        Some(vec![
-            (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-            (PgBuiltInOids::TEXTOID.oid(), key.clone().into_datum()),
-        ]),
+        &[DatumWithOid::from(db), DatumWithOid::from(key.clone())],
     )?;
 
     if !table.is_empty() {
@@ -533,10 +489,7 @@ pub fn cmd_expiretime(
          FROM pg_redis_key_expiry \
          WHERE db = $1 AND key = $2 AND expires_at > NOW()",
         None,
-        Some(vec![
-            (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-            (PgBuiltInOids::TEXTOID.oid(), key.into_datum()),
-        ]),
+        &[DatumWithOid::from(db), DatumWithOid::from(key)],
     )?;
     if exp_table.is_empty() {
         return Ok(RespValue::Integer(-1));
@@ -564,10 +517,7 @@ pub fn cmd_persist(
          SET expires_at = NULL \
          WHERE db = $1 AND key = $2 AND expires_at IS NOT NULL AND expires_at > NOW()",
         None,
-        Some(vec![
-            (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-            (PgBuiltInOids::TEXTOID.oid(), key.clone().into_datum()),
-        ]),
+        &[DatumWithOid::from(db), DatumWithOid::from(key.clone())],
     )?;
     if !updated.is_empty() {
         if let Some(c) = cache {
@@ -583,10 +533,7 @@ pub fn cmd_persist(
     let removed = client.update(
         "DELETE FROM pg_redis_key_expiry WHERE db = $1 AND key = $2 AND expires_at > NOW()",
         None,
-        Some(vec![
-            (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-            (PgBuiltInOids::TEXTOID.oid(), key.into_datum()),
-        ]),
+        &[DatumWithOid::from(db), DatumWithOid::from(key)],
     )?;
     Ok(RespValue::Integer(if !removed.is_empty() { 1 } else { 0 }))
 }
@@ -605,10 +552,7 @@ fn resolve_key_type(client: &SpiClient, db: i16, key: &str) -> SpiResult<String>
                 ELSE 'none' \
              END",
             None,
-            Some(vec![
-                (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-                (PgBuiltInOids::TEXTOID.oid(), key.into_datum()),
-            ]),
+            &[DatumWithOid::from(db), DatumWithOid::from(key)],
         )?
         .first()
         .get_one::<String>()?;
@@ -653,10 +597,7 @@ pub fn cmd_rename(
     client.update(
         "DELETE FROM pg_redis_strings WHERE db = $1 AND key = $2",
         None,
-        Some(vec![
-            (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-            (PgBuiltInOids::TEXTOID.oid(), new_key.clone().into_datum()),
-        ]),
+        &[DatumWithOid::from(db), DatumWithOid::from(new_key.clone())],
     )?;
     delete_non_string_key(client, db, &new_key)?;
 
@@ -674,22 +615,22 @@ pub fn cmd_rename(
     client.update(
         &upd_sql,
         None,
-        Some(vec![
-            (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-            (PgBuiltInOids::TEXTOID.oid(), old_key.clone().into_datum()),
-            (PgBuiltInOids::TEXTOID.oid(), new_key.clone().into_datum()),
-        ]),
+        &[
+            DatumWithOid::from(db),
+            DatumWithOid::from(old_key.clone()),
+            DatumWithOid::from(new_key.clone()),
+        ],
     )?;
 
     if key_type != "string" {
         client.update(
             "UPDATE pg_redis_key_expiry SET key = $3 WHERE db = $1 AND key = $2",
             None,
-            Some(vec![
-                (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-                (PgBuiltInOids::TEXTOID.oid(), old_key.clone().into_datum()),
-                (PgBuiltInOids::TEXTOID.oid(), new_key.clone().into_datum()),
-            ]),
+            &[
+                DatumWithOid::from(db),
+                DatumWithOid::from(old_key.clone()),
+                DatumWithOid::from(new_key.clone()),
+            ],
         )?;
     }
 
@@ -725,7 +666,9 @@ pub fn cmd_move(
     }
     let dst_db = dst_db_i64 as i16;
     if dst_db == db {
-        return Ok(RespValue::err("ERR source and destination objects are the same"));
+        return Ok(RespValue::err(
+            "ERR source and destination objects are the same",
+        ));
     }
 
     purge_if_expired_non_string(client, db, &key)?;
@@ -743,10 +686,7 @@ pub fn cmd_move(
     client.update(
         "DELETE FROM pg_redis_strings WHERE db = $1 AND key = $2",
         None,
-        Some(vec![
-            (PgBuiltInOids::INT2OID.oid(), dst_db.into_datum()),
-            (PgBuiltInOids::TEXTOID.oid(), key.clone().into_datum()),
-        ]),
+        &[DatumWithOid::from(dst_db), DatumWithOid::from(key.clone())],
     )?;
     delete_non_string_key(client, dst_db, &key)?;
 
@@ -764,22 +704,22 @@ pub fn cmd_move(
     client.update(
         &upd_sql,
         None,
-        Some(vec![
-            (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-            (PgBuiltInOids::TEXTOID.oid(), key.clone().into_datum()),
-            (PgBuiltInOids::INT2OID.oid(), dst_db.into_datum()),
-        ]),
+        &[
+            DatumWithOid::from(db),
+            DatumWithOid::from(key.clone()),
+            DatumWithOid::from(dst_db),
+        ],
     )?;
 
     if src_type != "string" {
         client.update(
             "UPDATE pg_redis_key_expiry SET db = $3 WHERE db = $1 AND key = $2",
             None,
-            Some(vec![
-                (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-                (PgBuiltInOids::TEXTOID.oid(), key.clone().into_datum()),
-                (PgBuiltInOids::INT2OID.oid(), dst_db.into_datum()),
-            ]),
+            &[
+                DatumWithOid::from(db),
+                DatumWithOid::from(key.clone()),
+                DatumWithOid::from(dst_db),
+            ],
         )?;
     }
 
@@ -830,26 +770,17 @@ pub fn cmd_swapdb(
         client.update(
             &s1,
             None,
-            Some(vec![
-                (PgBuiltInOids::INT2OID.oid(), tmp.into_datum()),
-                (PgBuiltInOids::INT2OID.oid(), db1.into_datum()),
-            ]),
+            &[DatumWithOid::from(tmp), DatumWithOid::from(db1)],
         )?;
         client.update(
             &s1,
             None,
-            Some(vec![
-                (PgBuiltInOids::INT2OID.oid(), db1.into_datum()),
-                (PgBuiltInOids::INT2OID.oid(), db2.into_datum()),
-            ]),
+            &[DatumWithOid::from(db1), DatumWithOid::from(db2)],
         )?;
         client.update(
             &s1,
             None,
-            Some(vec![
-                (PgBuiltInOids::INT2OID.oid(), db2.into_datum()),
-                (PgBuiltInOids::INT2OID.oid(), tmp.into_datum()),
-            ]),
+            &[DatumWithOid::from(db2), DatumWithOid::from(tmp)],
         )?;
     }
 
@@ -909,11 +840,7 @@ fn collect_all_keys(
         Some(_) => return Ok(Vec::new()),
     };
 
-    let table = client.select(
-        sql,
-        None,
-        Some(vec![(PgBuiltInOids::INT2OID.oid(), db.into_datum())]),
-    )?;
+    let table = client.select(sql, None, &[DatumWithOid::from(db)])?;
 
     let mut keys = BTreeSet::new();
     for row in table {
@@ -951,7 +878,6 @@ pub fn cmd_scan(client: &SpiClient, db: i16, args: &[Bytes]) -> SpiResult<RespVa
 
     let mut pattern: Option<String> = None;
     let mut type_filter: Option<String> = None;
-    let mut count: usize = 10;
 
     let mut i = 2;
     while i < args.len() {
@@ -974,7 +900,6 @@ pub fn cmd_scan(client: &SpiClient, db: i16, args: &[Bytes]) -> SpiResult<RespVa
                 if c <= 0 {
                     return Ok(RespValue::syntax_err());
                 }
-                count = c as usize;
                 i += 2;
             }
             "TYPE" => {
@@ -989,24 +914,18 @@ pub fn cmd_scan(client: &SpiClient, db: i16, args: &[Bytes]) -> SpiResult<RespVa
     }
 
     let all_keys = collect_all_keys(client, db, type_filter.as_deref())?;
-    let start = cursor as usize;
-    let end = (start + count).min(all_keys.len());
-    let next_cursor = if end >= all_keys.len() { 0 } else { end };
-
     let mut batch = Vec::new();
-    if start < all_keys.len() {
-        for k in &all_keys[start..end] {
-            if let Some(ref pat) = pattern {
-                if !glob_match(pat, k) {
-                    continue;
-                }
+    for k in &all_keys {
+        if let Some(ref pat) = pattern {
+            if !glob_match(pat, k) {
+                continue;
             }
-            batch.push(RespValue::bulk(k.clone()));
         }
+        batch.push(RespValue::bulk(k.clone()));
     }
 
     Ok(RespValue::Array(vec![
-        RespValue::bulk(next_cursor.to_string()),
+        RespValue::bulk("0"),
         RespValue::Array(batch),
     ]))
 }
@@ -1041,11 +960,7 @@ pub fn cmd_flushdb(
     }
     for tbl in ALL_TABLES_CANONICAL {
         let sql = format!("DELETE FROM {tbl} WHERE db = $1");
-        client.update(
-            &sql,
-            None,
-            Some(vec![(PgBuiltInOids::INT2OID.oid(), db.into_datum())]),
-        )?;
+        client.update(&sql, None, &[DatumWithOid::from(db)])?;
     }
     if let Some(c) = cache {
         c.clear();
@@ -1064,7 +979,7 @@ pub fn cmd_flushall(
     }
     for tbl in ALL_TABLES_CANONICAL {
         let sql = format!("DELETE FROM {tbl}");
-        client.update(&sql, None, None)?;
+        client.update(&sql, None, &[])?;
     }
     if let Some(c) = cache {
         c.clear();
@@ -1080,72 +995,75 @@ pub fn glob_match(pattern: &str, text: &str) -> bool {
 }
 
 fn glob_match_slice(p: &[char], t: &[char]) -> bool {
-    if p.is_empty() {
-        return t.is_empty();
+    let mut pattern_index = 0;
+    let mut text_index = 0;
+    let mut star_pattern = None;
+    let mut star_text = 0;
+
+    while text_index < t.len() {
+        if pattern_index < p.len() && p[pattern_index] == '*' {
+            while pattern_index < p.len() && p[pattern_index] == '*' {
+                pattern_index += 1;
+            }
+            star_pattern = Some(pattern_index);
+            star_text = text_index;
+            continue;
+        }
+
+        if pattern_index < p.len() {
+            if let Some(next_pattern) = glob_token_matches(p, pattern_index, t[text_index]) {
+                pattern_index = next_pattern;
+                text_index += 1;
+                continue;
+            }
+        }
+
+        let Some(star) = star_pattern else {
+            return false;
+        };
+        star_text += 1;
+        text_index = star_text;
+        pattern_index = star;
     }
-    match p[0] {
-        '*' => {
-            let mut next_p = 1;
-            while next_p < p.len() && p[next_p] == '*' {
-                next_p += 1;
-            }
-            if next_p == p.len() {
-                return true;
-            }
-            for i in 0..=t.len() {
-                if glob_match_slice(&p[next_p..], &t[i..]) {
-                    return true;
-                }
-            }
-            false
-        }
-        '?' => !t.is_empty() && glob_match_slice(&p[1..], &t[1..]),
-        '\\' => {
-            if p.len() >= 2 {
-                !t.is_empty() && t[0] == p[1] && glob_match_slice(&p[2..], &t[1..])
-            } else {
-                !t.is_empty() && t[0] == '\\' && glob_match_slice(&p[1..], &t[1..])
-            }
-        }
+
+    while pattern_index < p.len() && p[pattern_index] == '*' {
+        pattern_index += 1;
+    }
+    pattern_index == p.len()
+}
+
+fn glob_token_matches(pattern: &[char], start: usize, ch: char) -> Option<usize> {
+    match pattern[start] {
+        '?' => Some(start + 1),
+        '\\' if start + 1 < pattern.len() => (pattern[start + 1] == ch).then_some(start + 2),
         '[' => {
-            if t.is_empty() {
-                return false;
-            }
-            let mut idx = 1;
-            let negate = if idx < p.len() && p[idx] == '^' {
-                idx += 1;
+            let mut index = start + 1;
+            let negate = if index < pattern.len() && pattern[index] == '^' {
+                index += 1;
                 true
             } else {
                 false
             };
             let mut matched = false;
-            let ch = t[0];
-            while idx < p.len() && p[idx] != ']' {
-                if p[idx] == '\\' && idx + 1 < p.len() {
-                    if p[idx + 1] == ch {
-                        matched = true;
-                    }
-                    idx += 2;
-                } else if idx + 2 < p.len() && p[idx + 1] == '-' && p[idx + 2] != ']' {
-                    if ch >= p[idx] && ch <= p[idx + 2] {
-                        matched = true;
-                    }
-                    idx += 3;
+            while index < pattern.len() && pattern[index] != ']' {
+                if pattern[index] == '\\' && index + 1 < pattern.len() {
+                    matched |= pattern[index + 1] == ch;
+                    index += 2;
+                } else if index + 2 < pattern.len()
+                    && pattern[index + 1] == '-'
+                    && pattern[index + 2] != ']'
+                {
+                    matched |= pattern[index] <= ch && ch <= pattern[index + 2];
+                    index += 3;
                 } else {
-                    if p[idx] == ch {
-                        matched = true;
-                    }
-                    idx += 1;
+                    matched |= pattern[index] == ch;
+                    index += 1;
                 }
             }
-            if idx < p.len() && p[idx] == ']' {
-                idx += 1;
-            }
-            if negate {
-                matched = !matched;
-            }
-            matched && glob_match_slice(&p[idx..], &t[1..])
+            // Like Redis, a class without "]" ends with the pattern.
+            (matched != negate).then_some((index + 1).min(pattern.len()))
         }
-        c => !t.is_empty() && t[0] == c && glob_match_slice(&p[1..], &t[1..]),
+        expected if expected == ch => Some(start + 1),
+        _ => None,
     }
 }

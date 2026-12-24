@@ -1,5 +1,5 @@
 use bytes::Bytes;
-use pgrx::prelude::*;
+use pgrx::datum::DatumWithOid;
 use pgrx::spi::{SpiClient, SpiResult};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -60,15 +60,12 @@ pub fn get_from_db(
         Some(p) => client.select(
             &p.string_get,
             None,
-            Some(vec![db.into_datum(), key.into_datum()]),
+            &[DatumWithOid::from(db), DatumWithOid::from(key)],
         )?,
         None => client.select(
             SQL_STRING_GET,
             None,
-            Some(vec![
-                (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-                (PgBuiltInOids::TEXTOID.oid(), key.into_datum()),
-            ]),
+            &[DatumWithOid::from(db), DatumWithOid::from(key)],
         )?,
     };
 
@@ -100,6 +97,217 @@ pub fn get_from_db(
         }
         None => Ok(None),
     }
+}
+
+#[derive(Clone, Copy)]
+enum BitOverflow {
+    Wrap,
+    Sat,
+    Fail,
+}
+
+fn bitfield_type(raw: &Bytes) -> Option<u8> {
+    let text = std::str::from_utf8(raw).ok()?;
+    let width = text.strip_prefix('u')?.parse::<u8>().ok()?;
+    (1..=64).contains(&width).then_some(width)
+}
+
+fn bitfield_offset(raw: &Bytes, width: u8) -> Option<usize> {
+    let text = std::str::from_utf8(raw).ok()?;
+    let (value, relative) = if let Some(value) = text.strip_prefix('#') {
+        (value.parse::<usize>().ok()?, true)
+    } else {
+        (text.parse::<usize>().ok()?, false)
+    };
+    if relative {
+        value.checked_mul(width as usize)
+    } else {
+        Some(value)
+    }
+}
+
+fn bitfield_read(data: &[u8], offset: usize, width: u8) -> u64 {
+    let mut value = 0u64;
+    for bit in 0..width as usize {
+        let position = offset + bit;
+        let byte = position / 8;
+        let shift = 7 - position % 8;
+        value = (value << 1) | u64::from(data.get(byte).copied().unwrap_or(0) >> shift & 1);
+    }
+    value
+}
+
+fn bitfield_write(data: &mut Vec<u8>, offset: usize, width: u8, value: u64) {
+    let end = offset.saturating_add(width as usize);
+    data.resize(data.len().max(end.div_ceil(8)), 0);
+    for bit in 0..width as usize {
+        let position = offset + bit;
+        let byte = position / 8;
+        let shift = 7 - position % 8;
+        let mask = 1u8 << shift;
+        if value & (1u64 << (width as usize - bit - 1)) != 0 {
+            data[byte] |= mask;
+        } else {
+            data[byte] &= !mask;
+        }
+    }
+}
+
+pub fn cmd_bitfield(
+    client: &mut SpiClient,
+    plans: Option<&PreparedPlans>,
+    cache: Option<&L1Cache>,
+    db: i16,
+    args: &[Bytes],
+    read_only: bool,
+) -> SpiResult<RespValue> {
+    if args.len() < 4 {
+        return Ok(RespValue::wrong_arity(if read_only {
+            "bitfield_ro"
+        } else {
+            "bitfield"
+        }));
+    }
+    let key = as_str(&args[1]);
+    let mut data = get_from_db(client, plans, None, db, &key)?
+        .map(|value| value.to_vec())
+        .unwrap_or_default();
+    let mut overflow = BitOverflow::Wrap;
+    let mut changed = false;
+    let mut output = Vec::new();
+    let mut index = 2;
+
+    while index < args.len() {
+        let operation = as_str(&args[index]).to_ascii_uppercase();
+        match operation.as_str() {
+            "OVERFLOW" => {
+                if index + 1 >= args.len() {
+                    return Ok(RespValue::syntax_err());
+                }
+                overflow = match as_str(&args[index + 1]).to_ascii_uppercase().as_str() {
+                    "WRAP" => BitOverflow::Wrap,
+                    "SAT" => BitOverflow::Sat,
+                    "FAIL" => BitOverflow::Fail,
+                    _ => return Ok(RespValue::syntax_err()),
+                };
+                index += 2;
+            }
+            "GET" | "SET" | "INCRBY" => {
+                if read_only && operation != "GET" {
+                    return Ok(RespValue::err("ERR BITFIELD_RO only supports GET"));
+                }
+                let extra_args = if operation == "GET" { 2 } else { 3 };
+                if index + extra_args >= args.len() {
+                    return Ok(RespValue::syntax_err());
+                }
+                let width = match bitfield_type(&args[index + 1]) {
+                    Some(width) => width,
+                    None => return Ok(RespValue::err("ERR Invalid BITFIELD type")),
+                };
+                let offset = match bitfield_offset(&args[index + 2], width) {
+                    Some(offset) => offset,
+                    None => return Ok(RespValue::err("ERR Invalid BITFIELD offset")),
+                };
+                if (offset as u64).saturating_add(width as u64) > (1u64 << 32) {
+                    return Ok(RespValue::err("ERR bit offset is out of range"));
+                }
+                let current = bitfield_read(&data, offset, width);
+                match operation.as_str() {
+                    "GET" => {
+                        output.push(RespValue::Integer(current as i64));
+                        index += 3;
+                    }
+                    "SET" => {
+                        let value = match std::str::from_utf8(&args[index + 3])
+                            .ok()
+                            .and_then(|value| value.parse::<i128>().ok())
+                        {
+                            Some(value) => value as u64,
+                            None => return Ok(RespValue::not_integer_err()),
+                        };
+                        output.push(RespValue::Integer(current as i64));
+                        bitfield_write(&mut data, offset, width, value);
+                        changed = true;
+                        index += 4;
+                    }
+                    "INCRBY" => {
+                        if index + 3 >= args.len() {
+                            return Ok(RespValue::syntax_err());
+                        }
+                        let increment = match std::str::from_utf8(&args[index + 3])
+                            .ok()
+                            .and_then(|value| value.parse::<i64>().ok())
+                        {
+                            Some(value) => value as i128,
+                            None => return Ok(RespValue::not_integer_err()),
+                        };
+                        let max = if width == 64 {
+                            u64::MAX
+                        } else {
+                            (1u64 << width) - 1
+                        };
+                        let candidate = current as i128 + increment;
+                        let value = if candidate < 0 || candidate > max as i128 {
+                            match overflow {
+                                BitOverflow::Wrap => {
+                                    if width == 64 {
+                                        candidate as u64
+                                    } else {
+                                        candidate.rem_euclid(1i128 << width) as u64
+                                    }
+                                }
+                                BitOverflow::Sat => candidate.clamp(0, max as i128) as u64,
+                                BitOverflow::Fail => {
+                                    output.push(RespValue::Null);
+                                    index += 4;
+                                    continue;
+                                }
+                            }
+                        } else {
+                            candidate as u64
+                        };
+                        bitfield_write(&mut data, offset, width, value);
+                        changed = true;
+                        output.push(RespValue::Integer(value as i64));
+                        index += 4;
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            _ => return Ok(RespValue::syntax_err()),
+        }
+    }
+
+    if changed {
+        match plans {
+            Some(plans) => {
+                client.update(
+                    &plans.string_set_keep_ttl,
+                    None,
+                    &[
+                        DatumWithOid::from(db),
+                        DatumWithOid::from(key.clone()),
+                        DatumWithOid::from(data.clone()),
+                    ],
+                )?;
+            }
+            None => {
+                client.update(
+                    SQL_STRING_SET_KEEP_TTL,
+                    None,
+                    &[
+                        DatumWithOid::from(db),
+                        DatumWithOid::from(key.clone()),
+                        DatumWithOid::from(data.clone()),
+                    ],
+                )?;
+            }
+        }
+        if let Some(cache) = cache {
+            cache.invalidate(db, &key);
+        }
+    }
+    Ok(RespValue::Array(output))
 }
 
 pub fn cmd_get(
@@ -244,7 +452,9 @@ pub fn cmd_set(
 
     if cond == SetCondition::Nx && existing.is_some() {
         return Ok(if return_old {
-            existing.map(RespValue::BulkString).unwrap_or(RespValue::Null)
+            existing
+                .map(RespValue::BulkString)
+                .unwrap_or(RespValue::Null)
         } else {
             RespValue::Null
         });
@@ -260,16 +470,15 @@ pub fn cmd_set(
             client.update(
                 "DELETE FROM pg_redis_strings WHERE db = $1 AND key = $2",
                 None,
-                Some(vec![
-                    (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-                    (PgBuiltInOids::TEXTOID.oid(), key.clone().into_datum()),
-                ]),
+                &[DatumWithOid::from(db), DatumWithOid::from(key.clone())],
             )?;
             if let Some(c) = cache {
                 c.invalidate(db, &key);
             }
             return Ok(if return_old {
-                existing.map(RespValue::BulkString).unwrap_or(RespValue::Null)
+                existing
+                    .map(RespValue::BulkString)
+                    .unwrap_or(RespValue::Null)
             } else {
                 RespValue::ok()
             });
@@ -279,7 +488,9 @@ pub fn cmd_set(
     write_string(client, plans, cache, db, &key, &value, expiry)?;
 
     if return_old {
-        Ok(existing.map(RespValue::BulkString).unwrap_or(RespValue::Null))
+        Ok(existing
+            .map(RespValue::BulkString)
+            .unwrap_or(RespValue::Null))
     } else {
         Ok(RespValue::ok())
     }
@@ -302,18 +513,22 @@ fn write_string(
                     client.update(
                         &p.string_set_no_ttl,
                         None,
-                        Some(vec![db.into_datum(), key.into_datum(), val_slice.into_datum()]),
+                        &[
+                            DatumWithOid::from(db),
+                            DatumWithOid::from(key),
+                            DatumWithOid::from(val_slice),
+                        ],
                     )?;
                 }
                 None => {
                     client.update(
                         SQL_STRING_SET_NO_TTL,
                         None,
-                        Some(vec![
-                            (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-                            (PgBuiltInOids::TEXTOID.oid(), key.into_datum()),
-                            (PgBuiltInOids::BYTEAOID.oid(), val_slice.into_datum()),
-                        ]),
+                        &[
+                            DatumWithOid::from(db),
+                            DatumWithOid::from(key),
+                            DatumWithOid::from(val_slice),
+                        ],
                     )?;
                 }
             }
@@ -328,24 +543,24 @@ fn write_string(
                     client.update(
                         &p.string_set_with_ms,
                         None,
-                        Some(vec![
-                            db.into_datum(),
-                            key.into_datum(),
-                            val_slice.into_datum(),
-                            ms.into_datum(),
-                        ]),
+                        &[
+                            DatumWithOid::from(db),
+                            DatumWithOid::from(key),
+                            DatumWithOid::from(val_slice),
+                            DatumWithOid::from(ms),
+                        ],
                     )?;
                 }
                 None => {
                     client.update(
                         SQL_STRING_SET_WITH_MS,
                         None,
-                        Some(vec![
-                            (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-                            (PgBuiltInOids::TEXTOID.oid(), key.into_datum()),
-                            (PgBuiltInOids::BYTEAOID.oid(), val_slice.into_datum()),
-                            (PgBuiltInOids::INT8OID.oid(), ms.into_datum()),
-                        ]),
+                        &[
+                            DatumWithOid::from(db),
+                            DatumWithOid::from(key),
+                            DatumWithOid::from(val_slice),
+                            DatumWithOid::from(ms),
+                        ],
                     )?;
                 }
             }
@@ -360,18 +575,22 @@ fn write_string(
                     client.update(
                         &p.string_set_keep_ttl,
                         None,
-                        Some(vec![db.into_datum(), key.into_datum(), val_slice.into_datum()]),
+                        &[
+                            DatumWithOid::from(db),
+                            DatumWithOid::from(key),
+                            DatumWithOid::from(val_slice),
+                        ],
                     )?;
                 }
                 None => {
                     client.update(
                         SQL_STRING_SET_KEEP_TTL,
                         None,
-                        Some(vec![
-                            (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-                            (PgBuiltInOids::TEXTOID.oid(), key.into_datum()),
-                            (PgBuiltInOids::BYTEAOID.oid(), val_slice.into_datum()),
-                        ]),
+                        &[
+                            DatumWithOid::from(db),
+                            DatumWithOid::from(key),
+                            DatumWithOid::from(val_slice),
+                        ],
                     )?;
                 }
             }
@@ -416,7 +635,15 @@ pub fn cmd_setex(
             }
         }
     };
-    write_string(client, plans, cache, db, &key, &args[3], SetExpiry::Millis(ms))?;
+    write_string(
+        client,
+        plans,
+        cache,
+        db,
+        &key,
+        &args[3],
+        SetExpiry::Millis(ms),
+    )?;
     Ok(RespValue::ok())
 }
 
@@ -470,10 +697,7 @@ pub fn cmd_getdel(
         client.update(
             "DELETE FROM pg_redis_strings WHERE db = $1 AND key = $2",
             None,
-            Some(vec![
-                (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-                (PgBuiltInOids::TEXTOID.oid(), key.clone().into_datum()),
-            ]),
+            &[DatumWithOid::from(db), DatumWithOid::from(key.clone())],
         )?;
     }
     if let Some(c) = cache {
@@ -589,10 +813,7 @@ pub fn cmd_getex(
             client.update(
                 "UPDATE pg_redis_strings SET expires_at = NULL WHERE db = $1 AND key = $2",
                 None,
-                Some(vec![
-                    (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-                    (PgBuiltInOids::TEXTOID.oid(), key.clone().into_datum()),
-                ]),
+                &[DatumWithOid::from(db), DatumWithOid::from(key.clone())],
             )?;
             if let Some(c) = cache {
                 c.insert(db, key, val.clone(), None);
@@ -603,10 +824,7 @@ pub fn cmd_getex(
                 client.update(
                     "DELETE FROM pg_redis_strings WHERE db = $1 AND key = $2",
                     None,
-                    Some(vec![
-                        (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-                        (PgBuiltInOids::TEXTOID.oid(), key.clone().into_datum()),
-                    ]),
+                    &[DatumWithOid::from(db), DatumWithOid::from(key.clone())],
                 )?;
                 if let Some(c) = cache {
                     c.invalidate(db, &key);
@@ -618,11 +836,11 @@ pub fn cmd_getex(
                      SET expires_at = NOW() + ($3 * INTERVAL '1 millisecond') \
                      WHERE db = $1 AND key = $2",
                     None,
-                    Some(vec![
-                        (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-                        (PgBuiltInOids::TEXTOID.oid(), key.clone().into_datum()),
-                        (PgBuiltInOids::INT8OID.oid(), ms.into_datum()),
-                    ]),
+                    &[
+                        DatumWithOid::from(db),
+                        DatumWithOid::from(key.clone()),
+                        DatumWithOid::from(ms),
+                    ],
                 )?;
                 if let Some(c) = cache {
                     let rem = Duration::from_millis(ms as u64).saturating_sub(started.elapsed());
@@ -669,10 +887,10 @@ pub fn cmd_mset(
     db: i16,
     args: &[Bytes],
 ) -> SpiResult<RespValue> {
-    if args.len() < 3 || (args.len() - 1) % 2 != 0 {
+    if args.len() < 3 || !(args.len() - 1).is_multiple_of(2) {
         return Ok(RespValue::wrong_arity("mset"));
     }
-    for pair in args[1..].chunks_exact(2) {
+    for pair in args[1..].as_chunks::<2>().0 {
         let key = as_str(&pair[0]);
         write_string(client, plans, cache, db, &key, &pair[1], SetExpiry::None)?;
     }
@@ -692,7 +910,11 @@ pub fn cmd_incrby(
         Some(d) => d,
         None => {
             if args.len() != 3 {
-                return Ok(RespValue::wrong_arity(if negate { "decrby" } else { "incrby" }));
+                return Ok(RespValue::wrong_arity(if negate {
+                    "decrby"
+                } else {
+                    "incrby"
+                }));
             }
             let Some(d) = parse_i64(&args[2]) else {
                 return Ok(RespValue::not_integer_err());
@@ -709,7 +931,11 @@ pub fn cmd_incrby(
     };
 
     if delta_override.is_some() && args.len() != 2 {
-        return Ok(RespValue::wrong_arity(if delta < 0 { "decr" } else { "incr" }));
+        return Ok(RespValue::wrong_arity(if delta < 0 {
+            "decr"
+        } else {
+            "incr"
+        }));
     }
 
     let key = as_str(&args[1]);
@@ -726,7 +952,15 @@ pub fn cmd_incrby(
     };
 
     let next_bytes = Bytes::from(next.to_string());
-    write_string(client, plans, cache, db, &key, &next_bytes, SetExpiry::KeepTtl)?;
+    write_string(
+        client,
+        plans,
+        cache,
+        db,
+        &key,
+        &next_bytes,
+        SetExpiry::KeepTtl,
+    )?;
     Ok(RespValue::Integer(next))
 }
 
@@ -759,7 +993,15 @@ pub fn cmd_incrbyfloat(
     }
     let formatted = format_score(next);
     let next_bytes = Bytes::from(formatted);
-    write_string(client, plans, cache, db, &key, &next_bytes, SetExpiry::KeepTtl)?;
+    write_string(
+        client,
+        plans,
+        cache,
+        db,
+        &key,
+        &next_bytes,
+        SetExpiry::KeepTtl,
+    )?;
     Ok(RespValue::BulkString(next_bytes))
 }
 

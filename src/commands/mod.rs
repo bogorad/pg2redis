@@ -28,6 +28,7 @@ pub struct ConnectionState {
     pub authenticated: bool,
     pub in_multi: bool,
     pub multi_queue: Vec<Vec<Bytes>>,
+    pub watched: Vec<(i16, String, String)>,
     pub should_quit: bool,
 }
 
@@ -41,6 +42,7 @@ impl ConnectionState {
             authenticated: config::requirepass().is_none(),
             in_multi: false,
             multi_queue: Vec::new(),
+            watched: Vec::new(),
             should_quit: false,
         }
     }
@@ -70,6 +72,91 @@ pub fn cmd_name_upper(args: &[Bytes]) -> String {
         .unwrap_or_default()
 }
 
+fn is_binary_argument(command: &str, index: usize) -> bool {
+    match command {
+        "PING" | "ECHO" | "PUBLISH" | "EVAL" | "EVAL_RO" | "EVALSHA" | "EVALSHA_RO" => index > 0,
+        "SET" | "SETNX" | "GETSET" | "APPEND" => index == 2,
+        "SETEX" | "PSETEX" => index == 3,
+        "MSET" | "MSETNX" => index >= 2 && index.is_multiple_of(2),
+        _ => false,
+    }
+}
+
+fn validate_utf8_arguments(args: &[Bytes]) -> Result<(), RespValue> {
+    let command = cmd_name_upper(args);
+    for (index, argument) in args.iter().enumerate() {
+        if !is_binary_argument(&command, index) && std::str::from_utf8(argument).is_err() {
+            return Err(RespValue::err("ERR command arguments must be valid UTF-8"));
+        }
+    }
+    Ok(())
+}
+
+fn watch_fingerprint(client: &SpiClient, db: i16, key: &str) -> SpiResult<String> {
+    let row = client
+        .select(
+            r#"SELECT COALESCE(string_agg(item, ',' ORDER BY item), '') FROM (
+                SELECT 'strings:' || xmin::text || ':' || COALESCE(expires_at::text, '') || COALESCE((expires_at <= NOW())::text, '') AS item
+                  FROM pg_redis_strings WHERE db = $1 AND key = $2
+                UNION ALL
+                SELECT 'hashes:' || xmin::text AS item
+                  FROM pg_redis_hashes WHERE db = $1 AND key = $2
+                UNION ALL
+                SELECT 'lists:' || xmin::text AS item
+                  FROM pg_redis_lists WHERE db = $1 AND key = $2
+                UNION ALL
+                SELECT 'zsets:' || xmin::text AS item
+                  FROM pg_redis_zsets WHERE db = $1 AND key = $2
+                UNION ALL
+                SELECT 'sets:' || xmin::text AS item
+                  FROM pg_redis_sets WHERE db = $1 AND key = $2
+                UNION ALL
+                SELECT 'streams:' || xmin::text AS item
+                  FROM pg_redis_streams WHERE db = $1 AND key = $2
+                UNION ALL
+                SELECT 'expiry:' || xmin::text || ':' || expires_at::text || (expires_at <= NOW())::text AS item
+                  FROM pg_redis_key_expiry WHERE db = $1 AND key = $2
+            ) watched"#,
+            None,
+            &[pgrx::datum::DatumWithOid::from(db), pgrx::datum::DatumWithOid::from(key)],
+        )?
+        .first();
+    Ok(row.get::<String>(1)?.unwrap_or_default())
+}
+
+fn watch_command(
+    client: &SpiClient,
+    conn: &mut ConnectionState,
+    args: &[Bytes],
+) -> SpiResult<RespValue> {
+    if args.len() < 2 {
+        return Ok(RespValue::wrong_arity("watch"));
+    }
+    for raw_key in &args[1..] {
+        let key = String::from_utf8_lossy(raw_key).into_owned();
+        if conn
+            .watched
+            .iter()
+            .any(|(db, watched, _)| *db == conn.selected_db as i16 && watched == &key)
+        {
+            continue;
+        }
+        let fingerprint = watch_fingerprint(client, conn.selected_db as i16, &key)?;
+        conn.watched
+            .push((conn.selected_db as i16, key, fingerprint));
+    }
+    Ok(RespValue::ok())
+}
+
+fn watched_key_changed(client: &SpiClient, conn: &ConnectionState) -> SpiResult<bool> {
+    for (db, key, fingerprint) in &conn.watched {
+        if watch_fingerprint(client, *db, key)? != *fingerprint {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Detect whether `args` is a blocking command (`BZPOPMIN`, `BZPOPMAX`, `BLPOP`, `BRPOP`,
 /// or `XREAD ... BLOCK ...`) when not inside `MULTI`.
 pub fn parse_blocking_command(
@@ -87,7 +174,9 @@ pub fn parse_blocking_command(
             }
             let timeout_str = std::str::from_utf8(&args[args.len() - 1]).unwrap_or("");
             let Ok(timeout_secs) = timeout_str.parse::<f64>() else {
-                return Some(Err(RespValue::err("ERR timeout is not a float or out of range")));
+                return Some(Err(RespValue::err(
+                    "ERR timeout is not a float or out of range",
+                )));
             };
             if timeout_secs.is_nan() || timeout_secs < 0.0 {
                 return Some(Err(RespValue::err("ERR timeout is negative")));
@@ -108,7 +197,9 @@ pub fn parse_blocking_command(
             }
             let timeout_str = std::str::from_utf8(&args[args.len() - 1]).unwrap_or("");
             let Ok(timeout_secs) = timeout_str.parse::<f64>() else {
-                return Some(Err(RespValue::err("ERR timeout is not a float or out of range")));
+                return Some(Err(RespValue::err(
+                    "ERR timeout is not a float or out of range",
+                )));
             };
             if timeout_secs.is_nan() || timeout_secs < 0.0 {
                 return Some(Err(RespValue::err("ERR timeout is negative")));
@@ -282,9 +373,7 @@ fn handle_pubsub_cmd(pubsub: Option<&PubSubHub>, args: &[Bytes]) -> RespValue {
             if args.len() > 3 {
                 return RespValue::wrong_arity("pubsub|channels");
             }
-            let pat = args
-                .get(2)
-                .map(|b| String::from_utf8_lossy(b).into_owned());
+            let pat = args.get(2).map(|b| String::from_utf8_lossy(b).into_owned());
             let channels = pubsub
                 .map(|hub| hub.active_channels(pat.as_deref()))
                 .unwrap_or_default();
@@ -318,6 +407,7 @@ fn handle_reset_cmd(
     }
     conn.in_multi = false;
     conn.multi_queue.clear();
+    conn.watched.clear();
     conn.protocol = RespVersion::Resp2;
     conn.client_name = None;
     conn.selected_db = 0;
@@ -336,7 +426,10 @@ fn handle_subscribed_ping(conn: &ConnectionState, args: &[Bytes]) -> RespValue {
     }
     if conn.protocol == RespVersion::Resp2 {
         let payload = args.get(1).cloned().unwrap_or_default();
-        RespValue::Array(vec![RespValue::bulk("pong"), RespValue::BulkString(payload)])
+        RespValue::Array(vec![
+            RespValue::bulk("pong"),
+            RespValue::BulkString(payload),
+        ])
     } else {
         server::cmd_ping(args)
     }
@@ -404,9 +497,13 @@ fn try_execute_in_memory_multi(
             "MULTI" => Some(vec![RespValue::err("ERR MULTI calls can not be nested")]),
             "DISCARD" => {
                 conn.in_multi = false;
+                conn.watched.clear();
                 conn.multi_queue.clear();
                 Some(vec![RespValue::ok()])
             }
+            "WATCH" => Some(vec![RespValue::err(
+                "ERR WATCH inside MULTI is not allowed",
+            )]),
             "EXEC" => None,
             _ => {
                 conn.multi_queue.push(args.to_vec());
@@ -572,22 +669,38 @@ pub fn dispatch_with_spi(
     if args.is_empty() {
         return Ok(RespValue::err("ERR empty command"));
     }
+    if let Err(error) = validate_utf8_arguments(args) {
+        return Ok(error);
+    }
 
     let cmd = cmd_name_upper(args);
 
     if conn.in_multi {
         match cmd.as_str() {
             "MULTI" => return Ok(RespValue::err("ERR MULTI calls can not be nested")),
+            "WATCH" => return Ok(RespValue::err("ERR WATCH inside MULTI is not allowed")),
             "DISCARD" => {
                 conn.in_multi = false;
                 conn.multi_queue.clear();
+                conn.watched.clear();
                 return Ok(RespValue::ok());
             }
             "EXEC" => {
+                if watched_key_changed(client, conn)? {
+                    conn.in_multi = false;
+                    conn.multi_queue.clear();
+                    conn.watched.clear();
+                    return Ok(RespValue::Null);
+                }
                 conn.in_multi = false;
                 let queued = std::mem::take(&mut conn.multi_queue);
+                conn.watched.clear();
                 let mut results = Vec::with_capacity(queued.len());
                 for q_args in &queued {
+                    if let Err(error) = validate_utf8_arguments(q_args) {
+                        results.push(error);
+                        continue;
+                    }
                     let res = dispatch_single_non_multi(
                         client,
                         plans,
@@ -614,6 +727,11 @@ pub fn dispatch_with_spi(
         "MULTI" => {
             conn.in_multi = true;
             conn.multi_queue.clear();
+            Ok(RespValue::ok())
+        }
+        "WATCH" => watch_command(client, conn, args),
+        "UNWATCH" => {
+            conn.watched.clear();
             Ok(RespValue::ok())
         }
         "EXEC" => Ok(RespValue::err("ERR EXEC without MULTI")),
@@ -737,6 +855,8 @@ fn dispatch_single_non_multi(
         "INCRBYFLOAT" => strings::cmd_incrbyfloat(client, plans, cache, db, args),
         "APPEND" => strings::cmd_append(client, plans, cache, db, args),
         "STRLEN" => strings::cmd_strlen(client, plans, cache, db, args),
+        "BITFIELD" => strings::cmd_bitfield(client, plans, cache, db, args, false),
+        "BITFIELD_RO" => strings::cmd_bitfield(client, plans, cache, db, args, true),
 
         // Keys & Expiry
         "DEL" | "UNLINK" => keys::cmd_del(client, cache, db, args),
@@ -848,7 +968,10 @@ fn dispatch_single_non_multi(
                 .iter()
                 .map(|b| String::from_utf8_lossy(b).into_owned())
                 .collect();
-            Ok(lists::try_blpop_once(client, db, &keys, cmd == "BRPOP")?.unwrap_or(RespValue::Null))
+            Ok(
+                lists::try_blpop_once(client, db, &keys, cmd == "BRPOP")?
+                    .unwrap_or(RespValue::Null),
+            )
         }
 
         _ => Ok(RespValue::err(format!(
@@ -931,12 +1054,12 @@ pub fn execute_batch_in_worker(
             let chunk_guard = AssertUnwindSafe(chunk);
 
             crate::storage::run_worker_transaction(move || {
-                Spi::connect(|mut client| {
+                Spi::connect_mut(|client| {
                     let mut out = Vec::with_capacity(chunk_guard.len());
                     let mut mutated = Vec::new();
                     for args in *chunk_guard {
                         let val = dispatch_with_spi(
-                            &mut client,
+                            client,
                             *plans_guard,
                             *cache_guard,
                             *lua_guard,

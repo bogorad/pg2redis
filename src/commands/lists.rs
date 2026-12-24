@@ -1,5 +1,5 @@
 use bytes::Bytes;
-use pgrx::prelude::*;
+use pgrx::datum::DatumWithOid;
 use pgrx::spi::{SpiClient, SpiResult};
 
 use crate::commands::keys;
@@ -42,11 +42,11 @@ pub fn cmd_push(
         client.update(
             insert_sql,
             None,
-            Some(vec![
-                (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-                (PgBuiltInOids::TEXTOID.oid(), key.clone().into_datum()),
-                (PgBuiltInOids::TEXTOID.oid(), value.into_datum()),
-            ]),
+            &[
+                DatumWithOid::from(db),
+                DatumWithOid::from(key.clone()),
+                DatumWithOid::from(value),
+            ],
         )?;
     }
 
@@ -56,10 +56,7 @@ pub fn cmd_push(
         .select(
             "SELECT COUNT(*)::BIGINT FROM pg_redis_lists WHERE db = $1 AND key = $2",
             None,
-            Some(vec![
-                (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-                (PgBuiltInOids::TEXTOID.oid(), key.into_datum()),
-            ]),
+            &[DatumWithOid::from(db), DatumWithOid::from(key)],
         )?
         .first()
         .get_one::<i64>()?
@@ -85,7 +82,9 @@ pub fn cmd_pop(
             return Ok(RespValue::not_integer_err());
         };
         if c < 0 {
-            return Ok(RespValue::err("ERR value is out of range, must be positive"));
+            return Ok(RespValue::err(
+                "ERR value is out of range, must be positive",
+            ));
         }
         Some(c)
     } else {
@@ -119,11 +118,11 @@ pub fn cmd_pop(
     let table = client.update(
         &sql,
         None,
-        Some(vec![
-            (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-            (PgBuiltInOids::TEXTOID.oid(), key.clone().into_datum()),
-            (PgBuiltInOids::INT8OID.oid(), limit.into_datum()),
-        ]),
+        &[
+            DatumWithOid::from(db),
+            DatumWithOid::from(key.clone()),
+            DatumWithOid::from(limit),
+        ],
     )?;
 
     let mut rows: Vec<(i64, String)> = Vec::with_capacity(table.len());
@@ -172,10 +171,7 @@ pub fn cmd_lrange(client: &SpiClient, db: i16, args: &[Bytes]) -> SpiResult<Resp
         .select(
             "SELECT COUNT(*)::BIGINT FROM pg_redis_lists WHERE db = $1 AND key = $2",
             None,
-            Some(vec![
-                (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-                (PgBuiltInOids::TEXTOID.oid(), key.clone().into_datum()),
-            ]),
+            &[DatumWithOid::from(db), DatumWithOid::from(key.clone())],
         )?
         .first()
         .get_one::<i64>()?
@@ -205,12 +201,12 @@ pub fn cmd_lrange(client: &SpiClient, db: i16, args: &[Bytes]) -> SpiResult<Resp
          ORDER BY seq ASC \
          OFFSET $3 LIMIT $4",
         None,
-        Some(vec![
-            (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-            (PgBuiltInOids::TEXTOID.oid(), key.into_datum()),
-            (PgBuiltInOids::INT8OID.oid(), start.into_datum()),
-            (PgBuiltInOids::INT8OID.oid(), count.into_datum()),
-        ]),
+        &[
+            DatumWithOid::from(db),
+            DatumWithOid::from(key),
+            DatumWithOid::from(start),
+            DatumWithOid::from(count),
+        ],
     )?;
 
     let mut out = Vec::with_capacity(table.len());
@@ -233,10 +229,7 @@ pub fn cmd_llen(client: &SpiClient, db: i16, args: &[Bytes]) -> SpiResult<RespVa
         .select(
             "SELECT COUNT(*)::BIGINT FROM pg_redis_lists WHERE db = $1 AND key = $2",
             None,
-            Some(vec![
-                (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-                (PgBuiltInOids::TEXTOID.oid(), key.into_datum()),
-            ]),
+            &[DatumWithOid::from(db), DatumWithOid::from(key)],
         )?
         .first()
         .get_one::<i64>()?
@@ -260,10 +253,7 @@ pub fn cmd_lindex(client: &SpiClient, db: i16, args: &[Bytes]) -> SpiResult<Resp
         .select(
             "SELECT COUNT(*)::BIGINT FROM pg_redis_lists WHERE db = $1 AND key = $2",
             None,
-            Some(vec![
-                (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-                (PgBuiltInOids::TEXTOID.oid(), key.clone().into_datum()),
-            ]),
+            &[DatumWithOid::from(db), DatumWithOid::from(key.clone())],
         )?
         .first()
         .get_one::<i64>()?
@@ -279,11 +269,7 @@ pub fn cmd_lindex(client: &SpiClient, db: i16, args: &[Bytes]) -> SpiResult<Resp
     let table = client.select(
         "SELECT value FROM pg_redis_lists WHERE db = $1 AND key = $2 ORDER BY seq ASC OFFSET $3 LIMIT 1",
         None,
-        Some(vec![
-            (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-            (PgBuiltInOids::TEXTOID.oid(), key.into_datum()),
-            (PgBuiltInOids::INT8OID.oid(), idx.into_datum()),
-        ]),
+        &[DatumWithOid::from(db), DatumWithOid::from(key), DatumWithOid::from(idx)],
     )?;
     if table.is_empty() {
         Ok(RespValue::Null)
@@ -310,10 +296,7 @@ pub fn cmd_lset(client: &mut SpiClient, db: i16, args: &[Bytes]) -> SpiResult<Re
         .select(
             "SELECT COUNT(*)::BIGINT FROM pg_redis_lists WHERE db = $1 AND key = $2",
             None,
-            Some(vec![
-                (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-                (PgBuiltInOids::TEXTOID.oid(), key.clone().into_datum()),
-            ]),
+            &[DatumWithOid::from(db), DatumWithOid::from(key.clone())],
         )?
         .first()
         .get_one::<i64>()?
@@ -337,12 +320,12 @@ pub fn cmd_lset(client: &mut SpiClient, db: i16, args: &[Bytes]) -> SpiResult<Re
              WHERE db = $1 AND key = $2 ORDER BY seq ASC OFFSET $3 LIMIT 1 \
          )",
         None,
-        Some(vec![
-            (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-            (PgBuiltInOids::TEXTOID.oid(), key.into_datum()),
-            (PgBuiltInOids::INT8OID.oid(), idx.into_datum()),
-            (PgBuiltInOids::TEXTOID.oid(), value.into_datum()),
-        ]),
+        &[
+            DatumWithOid::from(db),
+            DatumWithOid::from(key),
+            DatumWithOid::from(idx),
+            DatumWithOid::from(value),
+        ],
     )?;
 
     Ok(RespValue::ok())
@@ -365,11 +348,11 @@ pub fn cmd_lrem(client: &mut SpiClient, db: i16, args: &[Bytes]) -> SpiResult<Re
         client.update(
             "DELETE FROM pg_redis_lists WHERE db = $1 AND key = $2 AND value = $3",
             None,
-            Some(vec![
-                (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-                (PgBuiltInOids::TEXTOID.oid(), key.clone().into_datum()),
-                (PgBuiltInOids::TEXTOID.oid(), element.into_datum()),
-            ]),
+            &[
+                DatumWithOid::from(db),
+                DatumWithOid::from(key.clone()),
+                DatumWithOid::from(element),
+            ],
         )?
     } else {
         let order = if count > 0 { "ASC" } else { "DESC" };
@@ -386,12 +369,12 @@ pub fn cmd_lrem(client: &mut SpiClient, db: i16, args: &[Bytes]) -> SpiResult<Re
         client.update(
             &sql,
             None,
-            Some(vec![
-                (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-                (PgBuiltInOids::TEXTOID.oid(), key.clone().into_datum()),
-                (PgBuiltInOids::TEXTOID.oid(), element.into_datum()),
-                (PgBuiltInOids::INT8OID.oid(), limit.into_datum()),
-            ]),
+            &[
+                DatumWithOid::from(db),
+                DatumWithOid::from(key.clone()),
+                DatumWithOid::from(element),
+                DatumWithOid::from(limit),
+            ],
         )?
     };
 
@@ -423,10 +406,7 @@ pub fn cmd_ltrim(client: &mut SpiClient, db: i16, args: &[Bytes]) -> SpiResult<R
         .select(
             "SELECT COUNT(*)::BIGINT FROM pg_redis_lists WHERE db = $1 AND key = $2",
             None,
-            Some(vec![
-                (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-                (PgBuiltInOids::TEXTOID.oid(), key.clone().into_datum()),
-            ]),
+            &[DatumWithOid::from(db), DatumWithOid::from(key.clone())],
         )?
         .first()
         .get_one::<i64>()?
@@ -447,10 +427,7 @@ pub fn cmd_ltrim(client: &mut SpiClient, db: i16, args: &[Bytes]) -> SpiResult<R
         client.update(
             "DELETE FROM pg_redis_lists WHERE db = $1 AND key = $2",
             None,
-            Some(vec![
-                (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-                (PgBuiltInOids::TEXTOID.oid(), key.clone().into_datum()),
-            ]),
+            &[DatumWithOid::from(db), DatumWithOid::from(key.clone())],
         )?;
         keys::cleanup_expiry_if_empty(client, "pg_redis_lists", db, &key)?;
         return Ok(RespValue::ok());
@@ -471,12 +448,7 @@ pub fn cmd_ltrim(client: &mut SpiClient, db: i16, args: &[Bytes]) -> SpiResult<R
         WHERE l.db = $1 AND l.key = $2 \
           AND NOT EXISTS (SELECT 1 FROM kept k WHERE k.db = l.db AND k.key = l.key AND k.seq = l.seq)",
         None,
-        Some(vec![
-            (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-            (PgBuiltInOids::TEXTOID.oid(), key.clone().into_datum()),
-            (PgBuiltInOids::INT8OID.oid(), start.into_datum()),
-            (PgBuiltInOids::INT8OID.oid(), keep_count.into_datum()),
-        ]),
+        &[DatumWithOid::from(db), DatumWithOid::from(key.clone()), DatumWithOid::from(start), DatumWithOid::from(keep_count)],
     )?;
     keys::cleanup_expiry_if_empty(client, "pg_redis_lists", db, &key)?;
 
@@ -554,10 +526,7 @@ pub fn cmd_lpos(client: &SpiClient, db: i16, args: &[Bytes]) -> SpiResult<RespVa
     let table = client.select(
         "SELECT value FROM pg_redis_lists WHERE db = $1 AND key = $2 ORDER BY seq ASC",
         None,
-        Some(vec![
-            (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-            (PgBuiltInOids::TEXTOID.oid(), key.into_datum()),
-        ]),
+        &[DatumWithOid::from(db), DatumWithOid::from(key)],
     )?;
 
     let mut items = Vec::with_capacity(table.len());
@@ -655,10 +624,7 @@ pub fn cmd_lmove(
     let table = client.update(
         &pop_sql,
         None,
-        Some(vec![
-            (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-            (PgBuiltInOids::TEXTOID.oid(), src_key.into_datum()),
-        ]),
+        &[DatumWithOid::from(db), DatumWithOid::from(src_key)],
     )?;
 
     if table.is_empty() {
@@ -681,11 +647,11 @@ pub fn cmd_lmove(
     client.update(
         push_sql,
         None,
-        Some(vec![
-            (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-            (PgBuiltInOids::TEXTOID.oid(), dst_key.into_datum()),
-            (PgBuiltInOids::TEXTOID.oid(), val.clone().into_datum()),
-        ]),
+        &[
+            DatumWithOid::from(db),
+            DatumWithOid::from(dst_key),
+            DatumWithOid::from(val.clone()),
+        ],
     )?;
 
     mutated_keys.push((db, dst_key.to_string()));
@@ -757,10 +723,7 @@ pub fn try_blpop_once(
         let table = client.update(
             &sql,
             None,
-            Some(vec![
-                (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-                (PgBuiltInOids::TEXTOID.oid(), key.clone().into_datum()),
-            ]),
+            &[DatumWithOid::from(db), DatumWithOid::from(key.clone())],
         )?;
         if !table.is_empty() {
             let val = table.first().get_one::<String>()?.unwrap_or_default();

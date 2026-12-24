@@ -1,5 +1,5 @@
 use bytes::Bytes;
-use pgrx::prelude::*;
+use pgrx::datum::DatumWithOid;
 use pgrx::spi::{SpiClient, SpiResult};
 
 use crate::commands::keys;
@@ -24,13 +24,9 @@ pub fn cmd_sadd(client: &mut SpiClient, db: i16, args: &[Bytes]) -> SpiResult<Re
     for raw_member in &args[2..] {
         let member = as_str(raw_member);
         let res = client.update(
-            "INSERT INTO pg_redis_sets (db, key, member) VALUES ($1, $2, $3) ON CONFLICT (db, key, member) DO NOTHING",
+            "INSERT INTO pg_redis_sets (db, key, member) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
             None,
-            Some(vec![
-                (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-                (PgBuiltInOids::TEXTOID.oid(), key.clone().into_datum()),
-                (PgBuiltInOids::TEXTOID.oid(), member.into_datum()),
-            ]),
+            &[DatumWithOid::from(db), DatumWithOid::from(key.clone()), DatumWithOid::from(member)],
         )?;
         added += res.len() as i64;
     }
@@ -51,13 +47,9 @@ pub fn cmd_srem(client: &mut SpiClient, db: i16, args: &[Bytes]) -> SpiResult<Re
     for raw_member in &args[2..] {
         let member = as_str(raw_member);
         let res = client.update(
-            "DELETE FROM pg_redis_sets WHERE db = $1 AND key = $2 AND member = $3",
+            "DELETE FROM pg_redis_sets WHERE db = $1 AND key = $2 AND md5(member) = md5($3) AND member = $3",
             None,
-            Some(vec![
-                (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-                (PgBuiltInOids::TEXTOID.oid(), key.clone().into_datum()),
-                (PgBuiltInOids::TEXTOID.oid(), member.into_datum()),
-            ]),
+            &[DatumWithOid::from(db), DatumWithOid::from(key.clone()), DatumWithOid::from(member)],
         )?;
         removed += res.len() as i64;
     }
@@ -80,10 +72,7 @@ pub fn cmd_smembers(client: &SpiClient, db: i16, args: &[Bytes]) -> SpiResult<Re
     let table = client.select(
         "SELECT member FROM pg_redis_sets WHERE db = $1 AND key = $2 ORDER BY member ASC",
         None,
-        Some(vec![
-            (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-            (PgBuiltInOids::TEXTOID.oid(), key.into_datum()),
-        ]),
+        &[DatumWithOid::from(db), DatumWithOid::from(key)],
     )?;
 
     let mut out = Vec::with_capacity(table.len());
@@ -106,13 +95,9 @@ pub fn cmd_sismember(client: &SpiClient, db: i16, args: &[Bytes]) -> SpiResult<R
     }
     let exists = client
         .select(
-            "SELECT EXISTS(SELECT 1 FROM pg_redis_sets WHERE db = $1 AND key = $2 AND member = $3)",
+            "SELECT EXISTS(SELECT 1 FROM pg_redis_sets WHERE db = $1 AND key = $2 AND md5(member) = md5($3) AND member = $3)",
             None,
-            Some(vec![
-                (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-                (PgBuiltInOids::TEXTOID.oid(), key.into_datum()),
-                (PgBuiltInOids::TEXTOID.oid(), member.into_datum()),
-            ]),
+            &[DatumWithOid::from(db), DatumWithOid::from(key), DatumWithOid::from(member)],
         )?
         .first()
         .get_one::<bool>()?
@@ -133,10 +118,7 @@ pub fn cmd_scard(client: &SpiClient, db: i16, args: &[Bytes]) -> SpiResult<RespV
         .select(
             "SELECT COUNT(*)::BIGINT FROM pg_redis_sets WHERE db = $1 AND key = $2",
             None,
-            Some(vec![
-                (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-                (PgBuiltInOids::TEXTOID.oid(), key.into_datum()),
-            ]),
+            &[DatumWithOid::from(db), DatumWithOid::from(key)],
         )?
         .first()
         .get_one::<i64>()?
@@ -155,7 +137,9 @@ pub fn cmd_spop(client: &mut SpiClient, db: i16, args: &[Bytes]) -> SpiResult<Re
             return Ok(RespValue::not_integer_err());
         };
         if c < 0 {
-            return Ok(RespValue::err("ERR value is out of range, must be positive"));
+            return Ok(RespValue::err(
+                "ERR value is out of range, must be positive",
+            ));
         }
         Some(c)
     } else {
@@ -180,14 +164,10 @@ pub fn cmd_spop(client: &mut SpiClient, db: i16, args: &[Bytes]) -> SpiResult<Re
             WHERE db = $1 AND key = $2 ORDER BY member ASC LIMIT $3 \
         ) \
         DELETE FROM pg_redis_sets s USING popped p \
-        WHERE s.db = p.db AND s.key = p.key AND s.member = p.member \
+        WHERE s.db = p.db AND s.key = p.key AND md5(s.member) = md5(p.member) AND s.member = p.member \
         RETURNING s.member",
         None,
-        Some(vec![
-            (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-            (PgBuiltInOids::TEXTOID.oid(), key.clone().into_datum()),
-            (PgBuiltInOids::INT8OID.oid(), limit.into_datum()),
-        ]),
+        &[DatumWithOid::from(db), DatumWithOid::from(key.clone()), DatumWithOid::from(limit)],
     )?;
 
     let mut members = Vec::with_capacity(table.len());
@@ -228,7 +208,6 @@ pub fn cmd_sscan(client: &SpiClient, db: i16, args: &[Bytes]) -> SpiResult<RespV
     }
 
     let mut pattern: Option<String> = None;
-    let mut count: usize = 10;
 
     let mut i = 3;
     while i < args.len() {
@@ -251,7 +230,6 @@ pub fn cmd_sscan(client: &SpiClient, db: i16, args: &[Bytes]) -> SpiResult<RespV
                 if c <= 0 {
                     return Ok(RespValue::syntax_err());
                 }
-                count = c as usize;
                 i += 2;
             }
             _ => return Ok(RespValue::syntax_err()),
@@ -268,10 +246,7 @@ pub fn cmd_sscan(client: &SpiClient, db: i16, args: &[Bytes]) -> SpiResult<RespV
     let table = client.select(
         "SELECT member FROM pg_redis_sets WHERE db = $1 AND key = $2 ORDER BY member ASC",
         None,
-        Some(vec![
-            (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-            (PgBuiltInOids::TEXTOID.oid(), key.into_datum()),
-        ]),
+        &[DatumWithOid::from(db), DatumWithOid::from(key)],
     )?;
 
     let mut members: Vec<String> = Vec::with_capacity(table.len());
@@ -281,24 +256,18 @@ pub fn cmd_sscan(client: &SpiClient, db: i16, args: &[Bytes]) -> SpiResult<RespV
         }
     }
 
-    let start = cursor as usize;
-    let end = (start + count).min(members.len());
-    let next_cursor = if end >= members.len() { 0 } else { end };
-
     let mut batch = Vec::new();
-    if start < members.len() {
-        for m in &members[start..end] {
-            if let Some(ref pat) = pattern {
-                if !keys::glob_match(pat, m) {
-                    continue;
-                }
+    for m in &members {
+        if let Some(ref pat) = pattern {
+            if !keys::glob_match(pat, m) {
+                continue;
             }
-            batch.push(RespValue::bulk(m.clone()));
         }
+        batch.push(RespValue::bulk(m.clone()));
     }
 
     Ok(RespValue::Array(vec![
-        RespValue::bulk(next_cursor.to_string()),
+        RespValue::bulk("0"),
         RespValue::Array(batch),
     ]))
 }

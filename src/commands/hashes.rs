@@ -1,5 +1,5 @@
 use bytes::Bytes;
-use pgrx::prelude::*;
+use pgrx::datum::DatumWithOid;
 use pgrx::spi::{SpiClient, SpiResult};
 
 use crate::commands::keys;
@@ -31,7 +31,7 @@ pub fn cmd_hset(
     hmset: bool,
 ) -> SpiResult<RespValue> {
     let name = if hmset { "hmset" } else { "hset" };
-    if args.len() < 4 || (args.len() - 2) % 2 != 0 {
+    if args.len() < 4 || !(args.len() - 2).is_multiple_of(2) {
         return Ok(RespValue::wrong_arity(name));
     }
 
@@ -39,7 +39,7 @@ pub fn cmd_hset(
     keys::purge_if_expired_non_string(client, db, &key)?;
     let mut added: i64 = 0;
 
-    for pair in args[2..].chunks_exact(2) {
+    for pair in args[2..].as_chunks::<2>().0 {
         let field = as_str(&pair[0]);
         let value = as_str(&pair[1]);
 
@@ -47,22 +47,22 @@ pub fn cmd_hset(
             Some(p) => client.update(
                 &p.hash_upsert,
                 None,
-                Some(vec![
-                    db.into_datum(),
-                    key.clone().into_datum(),
-                    field.into_datum(),
-                    value.into_datum(),
-                ]),
+                &[
+                    DatumWithOid::from(db),
+                    DatumWithOid::from(key.clone()),
+                    DatumWithOid::from(field),
+                    DatumWithOid::from(value),
+                ],
             )?,
             None => client.update(
                 SQL_HASH_UPSERT,
                 None,
-                Some(vec![
-                    (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-                    (PgBuiltInOids::TEXTOID.oid(), key.clone().into_datum()),
-                    (PgBuiltInOids::TEXTOID.oid(), field.into_datum()),
-                    (PgBuiltInOids::TEXTOID.oid(), value.into_datum()),
-                ]),
+                &[
+                    DatumWithOid::from(db),
+                    DatumWithOid::from(key.clone()),
+                    DatumWithOid::from(field),
+                    DatumWithOid::from(value),
+                ],
             )?,
         };
 
@@ -92,12 +92,12 @@ pub fn cmd_hsetnx(client: &mut SpiClient, db: i16, args: &[Bytes]) -> SpiResult<
          VALUES ($1, $2, $3, $4) \
          ON CONFLICT (db, key, field) DO NOTHING",
         None,
-        Some(vec![
-            (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-            (PgBuiltInOids::TEXTOID.oid(), key.into_datum()),
-            (PgBuiltInOids::TEXTOID.oid(), field.into_datum()),
-            (PgBuiltInOids::TEXTOID.oid(), value.into_datum()),
-        ]),
+        &[
+            DatumWithOid::from(db),
+            DatumWithOid::from(key),
+            DatumWithOid::from(field),
+            DatumWithOid::from(value),
+        ],
     )?;
     Ok(RespValue::Integer(if !res.is_empty() { 1 } else { 0 }))
 }
@@ -121,16 +121,20 @@ pub fn cmd_hget(
         Some(p) => client.select(
             &p.hash_get,
             None,
-            Some(vec![db.into_datum(), key.into_datum(), field.into_datum()]),
+            &[
+                DatumWithOid::from(db),
+                DatumWithOid::from(key),
+                DatumWithOid::from(field),
+            ],
         )?,
         None => client.select(
             SQL_HASH_GET,
             None,
-            Some(vec![
-                (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-                (PgBuiltInOids::TEXTOID.oid(), key.into_datum()),
-                (PgBuiltInOids::TEXTOID.oid(), field.into_datum()),
-            ]),
+            &[
+                DatumWithOid::from(db),
+                DatumWithOid::from(key),
+                DatumWithOid::from(field),
+            ],
         )?,
     };
 
@@ -164,20 +168,20 @@ pub fn cmd_hmget(
             Some(p) => client.select(
                 &p.hash_get,
                 None,
-                Some(vec![
-                    db.into_datum(),
-                    key.clone().into_datum(),
-                    field.into_datum(),
-                ]),
+                &[
+                    DatumWithOid::from(db),
+                    DatumWithOid::from(key.clone()),
+                    DatumWithOid::from(field),
+                ],
             )?,
             None => client.select(
                 SQL_HASH_GET,
                 None,
-                Some(vec![
-                    (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-                    (PgBuiltInOids::TEXTOID.oid(), key.clone().into_datum()),
-                    (PgBuiltInOids::TEXTOID.oid(), field.into_datum()),
-                ]),
+                &[
+                    DatumWithOid::from(db),
+                    DatumWithOid::from(key.clone()),
+                    DatumWithOid::from(field),
+                ],
             )?,
         };
         if table.is_empty() {
@@ -210,15 +214,12 @@ pub fn cmd_hgetall(
         Some(p) => client.select(
             &p.hash_getall,
             None,
-            Some(vec![db.into_datum(), key.into_datum()]),
+            &[DatumWithOid::from(db), DatumWithOid::from(key)],
         )?,
         None => client.select(
             SQL_HASH_GETALL,
             None,
-            Some(vec![
-                (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-                (PgBuiltInOids::TEXTOID.oid(), key.into_datum()),
-            ]),
+            &[DatumWithOid::from(db), DatumWithOid::from(key)],
         )?,
     };
 
@@ -246,11 +247,11 @@ pub fn cmd_hdel(client: &mut SpiClient, db: i16, args: &[Bytes]) -> SpiResult<Re
         let res = client.update(
             "DELETE FROM pg_redis_hashes WHERE db = $1 AND key = $2 AND field = $3",
             None,
-            Some(vec![
-                (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-                (PgBuiltInOids::TEXTOID.oid(), key.clone().into_datum()),
-                (PgBuiltInOids::TEXTOID.oid(), field.into_datum()),
-            ]),
+            &[
+                DatumWithOid::from(db),
+                DatumWithOid::from(key.clone()),
+                DatumWithOid::from(field),
+            ],
         )?;
         deleted += res.len() as i64;
     }
@@ -275,11 +276,7 @@ pub fn cmd_hexists(client: &SpiClient, db: i16, args: &[Bytes]) -> SpiResult<Res
         .select(
             "SELECT EXISTS(SELECT 1 FROM pg_redis_hashes WHERE db = $1 AND key = $2 AND field = $3)",
             None,
-            Some(vec![
-                (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-                (PgBuiltInOids::TEXTOID.oid(), key.into_datum()),
-                (PgBuiltInOids::TEXTOID.oid(), field.into_datum()),
-            ]),
+            &[DatumWithOid::from(db), DatumWithOid::from(key), DatumWithOid::from(field)],
         )?
         .first()
         .get_one::<bool>()?
@@ -299,10 +296,7 @@ pub fn cmd_hlen(client: &SpiClient, db: i16, args: &[Bytes]) -> SpiResult<RespVa
         .select(
             "SELECT COUNT(*)::BIGINT FROM pg_redis_hashes WHERE db = $1 AND key = $2",
             None,
-            Some(vec![
-                (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-                (PgBuiltInOids::TEXTOID.oid(), key.into_datum()),
-            ]),
+            &[DatumWithOid::from(db), DatumWithOid::from(key)],
         )?
         .first()
         .get_one::<i64>()?
@@ -321,10 +315,7 @@ pub fn cmd_hkeys(client: &SpiClient, db: i16, args: &[Bytes]) -> SpiResult<RespV
     let table = client.select(
         "SELECT field FROM pg_redis_hashes WHERE db = $1 AND key = $2 ORDER BY field ASC",
         None,
-        Some(vec![
-            (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-            (PgBuiltInOids::TEXTOID.oid(), key.into_datum()),
-        ]),
+        &[DatumWithOid::from(db), DatumWithOid::from(key)],
     )?;
     let mut keys_out = Vec::with_capacity(table.len());
     for row in table {
@@ -346,10 +337,7 @@ pub fn cmd_hvals(client: &SpiClient, db: i16, args: &[Bytes]) -> SpiResult<RespV
     let table = client.select(
         "SELECT value FROM pg_redis_hashes WHERE db = $1 AND key = $2 ORDER BY field ASC",
         None,
-        Some(vec![
-            (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-            (PgBuiltInOids::TEXTOID.oid(), key.into_datum()),
-        ]),
+        &[DatumWithOid::from(db), DatumWithOid::from(key)],
     )?;
     let mut vals = Vec::with_capacity(table.len());
     for row in table {
@@ -381,20 +369,20 @@ pub fn cmd_hincrby(
             Some(p) => client.select(
                 &p.hash_get,
                 None,
-                Some(vec![
-                    db.into_datum(),
-                    key.clone().into_datum(),
-                    field.clone().into_datum(),
-                ]),
+                &[
+                    DatumWithOid::from(db),
+                    DatumWithOid::from(key.clone()),
+                    DatumWithOid::from(field.clone()),
+                ],
             )?,
             None => client.select(
                 SQL_HASH_GET,
                 None,
-                Some(vec![
-                    (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-                    (PgBuiltInOids::TEXTOID.oid(), key.clone().into_datum()),
-                    (PgBuiltInOids::TEXTOID.oid(), field.clone().into_datum()),
-                ]),
+                &[
+                    DatumWithOid::from(db),
+                    DatumWithOid::from(key.clone()),
+                    DatumWithOid::from(field.clone()),
+                ],
             )?,
         };
         if table.is_empty() {
@@ -418,24 +406,24 @@ pub fn cmd_hincrby(
             client.update(
                 &p.hash_upsert,
                 None,
-                Some(vec![
-                    db.into_datum(),
-                    key.into_datum(),
-                    field.into_datum(),
-                    next_str.into_datum(),
-                ]),
+                &[
+                    DatumWithOid::from(db),
+                    DatumWithOid::from(key),
+                    DatumWithOid::from(field),
+                    DatumWithOid::from(next_str),
+                ],
             )?;
         }
         None => {
             client.update(
                 SQL_HASH_UPSERT,
                 None,
-                Some(vec![
-                    (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-                    (PgBuiltInOids::TEXTOID.oid(), key.into_datum()),
-                    (PgBuiltInOids::TEXTOID.oid(), field.into_datum()),
-                    (PgBuiltInOids::TEXTOID.oid(), next_str.into_datum()),
-                ]),
+                &[
+                    DatumWithOid::from(db),
+                    DatumWithOid::from(key),
+                    DatumWithOid::from(field),
+                    DatumWithOid::from(next_str),
+                ],
             )?;
         }
     }
@@ -464,20 +452,20 @@ pub fn cmd_hincrbyfloat(
             Some(p) => client.select(
                 &p.hash_get,
                 None,
-                Some(vec![
-                    db.into_datum(),
-                    key.clone().into_datum(),
-                    field.clone().into_datum(),
-                ]),
+                &[
+                    DatumWithOid::from(db),
+                    DatumWithOid::from(key.clone()),
+                    DatumWithOid::from(field.clone()),
+                ],
             )?,
             None => client.select(
                 SQL_HASH_GET,
                 None,
-                Some(vec![
-                    (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-                    (PgBuiltInOids::TEXTOID.oid(), key.clone().into_datum()),
-                    (PgBuiltInOids::TEXTOID.oid(), field.clone().into_datum()),
-                ]),
+                &[
+                    DatumWithOid::from(db),
+                    DatumWithOid::from(key.clone()),
+                    DatumWithOid::from(field.clone()),
+                ],
             )?,
         };
         if table.is_empty() {
@@ -504,24 +492,24 @@ pub fn cmd_hincrbyfloat(
             client.update(
                 &p.hash_upsert,
                 None,
-                Some(vec![
-                    db.into_datum(),
-                    key.into_datum(),
-                    field.into_datum(),
-                    formatted.clone().into_datum(),
-                ]),
+                &[
+                    DatumWithOid::from(db),
+                    DatumWithOid::from(key),
+                    DatumWithOid::from(field),
+                    DatumWithOid::from(formatted.clone()),
+                ],
             )?;
         }
         None => {
             client.update(
                 SQL_HASH_UPSERT,
                 None,
-                Some(vec![
-                    (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-                    (PgBuiltInOids::TEXTOID.oid(), key.into_datum()),
-                    (PgBuiltInOids::TEXTOID.oid(), field.into_datum()),
-                    (PgBuiltInOids::TEXTOID.oid(), formatted.clone().into_datum()),
-                ]),
+                &[
+                    DatumWithOid::from(db),
+                    DatumWithOid::from(key),
+                    DatumWithOid::from(field),
+                    DatumWithOid::from(formatted.clone()),
+                ],
             )?;
         }
     }
@@ -543,7 +531,6 @@ pub fn cmd_hscan(client: &SpiClient, db: i16, args: &[Bytes]) -> SpiResult<RespV
     }
 
     let mut pattern: Option<String> = None;
-    let mut count: usize = 10;
     let mut novalues = false;
 
     let mut i = 3;
@@ -567,7 +554,6 @@ pub fn cmd_hscan(client: &SpiClient, db: i16, args: &[Bytes]) -> SpiResult<RespV
                 if c <= 0 {
                     return Ok(RespValue::syntax_err());
                 }
-                count = c as usize;
                 i += 2;
             }
             "NOVALUES" => {
@@ -588,10 +574,7 @@ pub fn cmd_hscan(client: &SpiClient, db: i16, args: &[Bytes]) -> SpiResult<RespV
     let table = client.select(
         "SELECT field, value FROM pg_redis_hashes WHERE db = $1 AND key = $2 ORDER BY field ASC",
         None,
-        Some(vec![
-            (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-            (PgBuiltInOids::TEXTOID.oid(), key.into_datum()),
-        ]),
+        &[DatumWithOid::from(db), DatumWithOid::from(key)],
     )?;
 
     let mut entries: Vec<(String, String)> = Vec::with_capacity(table.len());
@@ -601,27 +584,21 @@ pub fn cmd_hscan(client: &SpiClient, db: i16, args: &[Bytes]) -> SpiResult<RespV
         entries.push((f, v));
     }
 
-    let start = cursor as usize;
-    let end = (start + count).min(entries.len());
-    let next_cursor = if end >= entries.len() { 0 } else { end };
-
     let mut batch = Vec::new();
-    if start < entries.len() {
-        for (f, v) in &entries[start..end] {
-            if let Some(ref pat) = pattern {
-                if !keys::glob_match(pat, f) {
-                    continue;
-                }
+    for (f, v) in &entries {
+        if let Some(ref pat) = pattern {
+            if !keys::glob_match(pat, f) {
+                continue;
             }
-            batch.push(RespValue::bulk(f.clone()));
-            if !novalues {
-                batch.push(RespValue::bulk(v.clone()));
-            }
+        }
+        batch.push(RespValue::bulk(f.clone()));
+        if !novalues {
+            batch.push(RespValue::bulk(v.clone()));
         }
     }
 
     Ok(RespValue::Array(vec![
-        RespValue::bulk(next_cursor.to_string()),
+        RespValue::bulk("0"),
         RespValue::Array(batch),
     ]))
 }

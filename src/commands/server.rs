@@ -45,8 +45,7 @@ pub fn cmd_auth(conn: &mut ConnectionState, args: &[Bytes]) -> RespValue {
         );
     };
 
-    if user.eq_ignore_ascii_case(b"default")
-        && config::constant_time_eq(pass, expected.as_bytes())
+    if user.eq_ignore_ascii_case(b"default") && config::constant_time_eq(pass, expected.as_bytes())
     {
         conn.authenticated = true;
         RespValue::ok()
@@ -286,7 +285,7 @@ pub fn cmd_client(
                     RespValue::err("ERR No such client")
                 };
             }
-            if args.len() < 4 || (args.len() - 2) % 2 != 0 {
+            if args.len() < 4 || !(args.len() - 2).is_multiple_of(2) {
                 return RespValue::syntax_err();
             }
             let mut killed: i64 = 0;
@@ -295,7 +294,9 @@ pub fn cmd_client(
                 let opt = as_str(&args[i]).to_uppercase();
                 match opt.as_str() {
                     "ID" => {
-                        let Ok(id) = std::str::from_utf8(&args[i + 1]).unwrap_or("").parse::<u64>()
+                        let Ok(id) = std::str::from_utf8(&args[i + 1])
+                            .unwrap_or("")
+                            .parse::<u64>()
                         else {
                             return RespValue::not_integer_err();
                         };
@@ -317,22 +318,136 @@ pub fn cmd_client(
 
 pub fn cmd_command(args: &[Bytes]) -> RespValue {
     const CMDS: &[&str] = &[
-        "ping", "echo", "quit", "reset", "select", "hello", "client", "command", "info", "config",
-        "time", "auth", "multi", "exec", "discard", "publish", "subscribe", "unsubscribe",
-        "psubscribe", "punsubscribe", "pubsub", "eval", "eval_ro", "evalsha", "evalsha_ro",
-        "script", "get", "getex", "set", "setex", "psetex", "setnx", "getset", "getdel", "mget",
-        "mset", "incr", "incrby", "decr", "decrby", "incrbyfloat", "append", "strlen", "del",
-        "unlink", "exists", "expire", "pexpire", "expireat", "pexpireat", "expiretime",
-        "pexpiretime", "ttl", "pttl", "persist", "type", "rename", "move", "swapdb", "keys", "scan",
-        "dbsize", "flushdb", "flushall", "hset", "hmset", "hsetnx", "hget", "hmget", "hgetall",
-        "hdel", "hexists", "hlen", "hkeys", "hvals", "hincrby", "hincrbyfloat", "hscan", "lpush",
+        "ping",
+        "echo",
+        "quit",
+        "reset",
+        "select",
+        "hello",
+        "client",
+        "command",
+        "info",
+        "config",
+        "time",
+        "auth",
+        "multi",
+        "exec",
+        "discard",
+        "watch",
+        "unwatch",
+        "bitfield",
+        "bitfield_ro",
+        "publish",
+        "subscribe",
+        "unsubscribe",
+        "psubscribe",
+        "punsubscribe",
+        "pubsub",
+        "eval",
+        "eval_ro",
+        "evalsha",
+        "evalsha_ro",
+        "script",
+        "get",
+        "getex",
+        "set",
+        "setex",
+        "psetex",
+        "setnx",
+        "getset",
+        "getdel",
+        "mget",
+        "mset",
+        "incr",
+        "incrby",
+        "decr",
+        "decrby",
+        "incrbyfloat",
+        "append",
+        "strlen",
+        "del",
+        "unlink",
+        "exists",
+        "expire",
+        "pexpire",
+        "expireat",
+        "pexpireat",
+        "expiretime",
+        "pexpiretime",
+        "ttl",
+        "pttl",
+        "persist",
+        "type",
+        "rename",
+        "move",
+        "swapdb",
+        "keys",
+        "scan",
+        "dbsize",
+        "flushdb",
+        "flushall",
+        "hset",
+        "hmset",
+        "hsetnx",
+        "hget",
+        "hmget",
+        "hgetall",
+        "hdel",
+        "hexists",
+        "hlen",
+        "hkeys",
+        "hvals",
+        "hincrby",
+        "hincrbyfloat",
+        "hscan",
+        "lpush",
         "rpush",
-        "lpop", "rpop", "lrange", "llen", "lindex", "lset", "lrem", "ltrim", "lpos", "rpoplpush",
-        "lmove", "blpop", "brpop", "zadd", "zrange", "zrevrange", "zrangebyscore",
-        "zrevrangebyscore", "zrem", "zremrangebyrank", "zremrangebyscore", "zpopmin", "zpopmax",
-        "bzpopmin", "bzpopmax", "zscore", "zcard", "zrank", "zrevrank", "zincrby", "zcount",
-        "zscan", "sadd", "srem", "smembers", "sismember", "scard", "spop", "sscan", "xadd",
-        "xtrim", "xlen", "xdel", "xrange", "xrevrange", "xread",
+        "lpop",
+        "rpop",
+        "lrange",
+        "llen",
+        "lindex",
+        "lset",
+        "lrem",
+        "ltrim",
+        "lpos",
+        "rpoplpush",
+        "lmove",
+        "blpop",
+        "brpop",
+        "zadd",
+        "zrange",
+        "zrevrange",
+        "zrangebyscore",
+        "zrevrangebyscore",
+        "zrem",
+        "zremrangebyrank",
+        "zremrangebyscore",
+        "zpopmin",
+        "zpopmax",
+        "bzpopmin",
+        "bzpopmax",
+        "zscore",
+        "zcard",
+        "zrank",
+        "zrevrank",
+        "zincrby",
+        "zcount",
+        "zscan",
+        "sadd",
+        "srem",
+        "smembers",
+        "sismember",
+        "scard",
+        "spop",
+        "sscan",
+        "xadd",
+        "xtrim",
+        "xlen",
+        "xdel",
+        "xrange",
+        "xrevrange",
+        "xread",
     ];
     if args.len() >= 2 {
         let sub = as_str(&args[1]).to_uppercase();

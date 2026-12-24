@@ -1,0 +1,2 @@
+-- The 0.8.0 defaults apply to new installations. Existing table persistence
+-- modes stay unchanged during an extension upgrade.

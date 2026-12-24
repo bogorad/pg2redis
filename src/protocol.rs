@@ -37,6 +37,8 @@ pub enum RespValue {
     Array(Vec<RespValue>),
     /// Ordered key-value map: serialized as flat array in RESP2, `%N\r\n` map in RESP3.
     Map(Vec<(RespValue, RespValue)>),
+    /// XREAD: a map in RESP3, an array of [key, entries] pairs in RESP2 and in Lua.
+    KeyedArray(Vec<(RespValue, RespValue)>),
     /// Sorted-set member/score pairs: serialized as flat `[member, score_str, ...]` in RESP2,
     /// and `[[member, Double(score)], ...]` in RESP3.
     ScoredArray(Vec<(Bytes, f64)>),
@@ -269,9 +271,13 @@ fn to_resp2_frame(value: &RespValue) -> Resp2Frame {
         RespValue::BulkString(b) => Resp2Frame::BulkString(b.clone()),
         RespValue::Null => Resp2Frame::Null,
         RespValue::Double(d) => Resp2Frame::BulkString(Bytes::from(format_score(*d))),
-        RespValue::Array(items) => {
-            Resp2Frame::Array(items.iter().map(to_resp2_frame).collect())
-        }
+        RespValue::Array(items) => Resp2Frame::Array(items.iter().map(to_resp2_frame).collect()),
+        RespValue::KeyedArray(pairs) => Resp2Frame::Array(
+            pairs
+                .iter()
+                .map(|(k, v)| Resp2Frame::Array(vec![to_resp2_frame(k), to_resp2_frame(v)]))
+                .collect(),
+        ),
         RespValue::Map(pairs) => {
             let mut flat = Vec::with_capacity(pairs.len() * 2);
             for (k, v) in pairs {
@@ -352,7 +358,7 @@ fn encode_resp3(value: &RespValue, out: &mut BytesMut) {
                 encode_resp3(item, out);
             }
         }
-        RespValue::Map(pairs) => {
+        RespValue::Map(pairs) | RespValue::KeyedArray(pairs) => {
             out.put_u8(b'%');
             out.extend_from_slice(pairs.len().to_string().as_bytes());
             out.extend_from_slice(b"\r\n");

@@ -2,6 +2,25 @@
 
 All notable changes to `pg_redis_core` are documented in this file.
 
+## [0.8.0] - 2026-12-24
+
+### Changed
+- Ported the extension from pgrx 0.11.4 to pgrx 0.20.1. The supported PostgreSQL feature set is 15 through 19. The Cargo default is `pg19`.
+- Set `pg_redis.bind_address = 127.0.0.1` and `pg_redis.unlogged = on` as the defaults. New catalog tables are UNLOGGED. Existing tables keep their persistence mode during startup and upgrades.
+- Added a Nix flake for aarch64-linux and x86_64-linux with the package, an overlay, a NixOS module, a development shell and checks with a virtual machine.
+- Added a Justfile and a temporary PostgreSQL test runner without container tooling.
+- Renamed the main client suites to `tests/clients/bullmq` and `tests/clients/sidekiq`.
+- Removed the original documentation site and kept the commands, configuration, storage schema, and performance pages as plain Markdown.
+- The listener remains TCP based. Unix socket transport is not included because the current listener path has no Unix socket abstraction.
+- `LLEN` keeps its row count query. List rows can have sequence gaps after removals, so an arithmetic sequence range cannot replace `COUNT(*)` safely without a storage redesign.
+- Added `WATCH` and `UNWATCH`, `BITFIELD` and `BITFIELD_RO` for the unsigned `GET`, `SET`, `INCRBY`, and `OVERFLOW` forms used by current Redis clients.
+- Added compact hash uniqueness indexes for set and sorted-set members. The worker migrates existing tables by dropping the old member btree primary keys and creating the hash indexes.
+- Set the default of `pg_redis.lua_time_limit_ms` to 300000. BullMQ empties a queue with one script, and a short limit makes this fail for a large queue.
+- Commands with a key, field or member that is not valid UTF-8 give an error, also in `MULTI`.
+
+### Tested
+- The integration runner targets PostgreSQL 19, BullMQ 6.7.12, ioredis 6.1.1, Socket.IO Redis adapter coverage, and Sidekiq 8.1.7.
+
 ## [0.7.0] - 2026-12-24
 
 ### Added
@@ -14,12 +33,9 @@ All notable changes to `pg_redis_core` are documented in this file.
 - **Opt-In Volatile-TTL Quota for Disposable Strings (`pg_redis.disposable_*`):**
   - Added strictly opt-in early eviction requiring all three Postmaster GUCs together: `pg_redis.disposable_db` (nonzero DB `1..databases-1`), `pg_redis.disposable_prefix` (non-blank literal case-sensitive prefix), and `pg_redis.disposable_max_keys` (`> 0`).
   - Trims up to `1,000` excess live expiring strings per regular sweep (shortest remaining TTL first via `FOR UPDATE SKIP LOCKED`), invalidates trimmed L1 entries only after PostgreSQL commit succeeds, preserves `noeviction` as the global default (protecting BullMQ queues, locks, DB 0, non-expiring strings, and collections), and reports `disposable_policy`, `disposable_db`, `disposable_max_keys`, and `disposable_evicted_keys` in `INFO`.
-- **Docker Environment Variable & Secret File Configuration (`docker/pg-redis-entrypoint.sh`, `docker/init-conf.sh`, `docker/Dockerfile`):**
-  - Added a Docker entrypoint bridge translating all 24 `pg_redis.*` GUCs (`PG_REDIS_<UPPER_NAME>` and `<VAR>_FILE`, such as `PG_REDIS_REQUIREPASS_FILE`) into a mode-`0600` `/run/postgresql/pg_redis.conf` included from `$PGDATA/postgresql.conf` while keeping PostgreSQL GUCs as the single source of truth (`CLI -c` > `ALTER SYSTEM` > `PG_REDIS_*` > defaults).
-  - Fails fast on unknown `PG_REDIS_*` typos, conflicting `VAR`/`VAR_FILE` pairs, unreadable/multi-line/NUL secret files, and invalid types; properly escapes PostgreSQL `guc-file.l` string literals; works across persisted `$PGDATA` restarts and `--user postgres`; and scrubs `PG_REDIS_*` from the `postgres` process environment before `exec`.
 - **Tests, Churn Benchmark & Upgrade Script:**
   - Added `sql/pg_redis_core--0.6.0--0.7.0.sql`.
-  - Added `tests/test_cache_expiry.sh`, `tests/test_docker_env_config.sh` (both wired into `tests/run_all_tests.sh` for PG 15 & PG 16), and `tests/bench_expiry.sh` with measured PG 16 baseline-vs-adaptive churn benchmarks documented in `docs/architecture/performance.md`.
+  - Added the cache expiry tests and measured PostgreSQL churn benchmarks.
 
 ### Fixed
 - **Read-Only `CONFIG` Correctness (`src/commands/server.rs`):** Rejected unsupported `CONFIG` writes (`CONFIG SET`, `CONFIG RESETSTAT`, etc.) with `-ERR only CONFIG GET is supported; configure pg_redis via PostgreSQL` instead of silently returning `+OK`, enforced arity checks, and supported multiple deduplicated glob patterns in `CONFIG GET`.
@@ -87,13 +103,8 @@ All notable changes to `pg_redis_core` are documented in this file.
   - Strict RESP2 subscribed-mode enforcement (allowing `SUBSCRIBE`, `UNSUBSCRIBE`, `PING` returning `["pong", msg]`, `QUIT`, and `RESET`) while permitting concurrent commands in RESP3.
   - Zero-copy in-process `PubSubHub` over per-connection Tokio `mpsc::unbounded_channel` on the single-threaded background worker `LocalSet`: zero PostgreSQL SPI overhead, arbitrary binary-safe payloads exceeding PostgreSQL's 8 KB `NOTIFY` limit (verified at 32 KB+), strict FIFO ordering, idle subscribers never block other clients or BullMQ workers, and RAII `PubSubClientGuard` cleanup on disconnect.
   - Support for `redis.call('PUBLISH', ...)` inside Lua 5.1 scripts and `PUBLISH` inside `MULTI`/`EXEC` transactions.
-- **PostgreSQL 16 Build & Release Matrix:**
-  - Parameterized `docker/Dockerfile` with `ARG PG_MAJOR=15` supporting both PostgreSQL 15 and PostgreSQL 16 (`cargo pgrx package --features pg15|pg16`).
-  - Expanded `.github/workflows/release.yml` to build, smoke-test, and publish prebuilt extension binaries and multi-arch GHCR images for `pg15-linux-amd64`, `pg15-linux-arm64`, `pg16-linux-amd64`, and `pg16-linux-arm64`.
-  - Added PostgreSQL extension upgrade script `sql/pg_redis_core--0.2.0--0.3.0.sql`.
 - **End-to-End Test Suites:**
   - Added `tests/clients/pubsub/` pinning `ioredis@5.11.1` and `bullmq@5.13.0` covering all Pub/Sub edge cases, idle concurrency, disconnect/reconnect/resubscribe, 100-message FIFO ordering, binary safety, and 32 KB+ payloads.
-  - Added `tests/test_solar_nest_isolation.sh` verifying `pg_redis.database=solar_nest_redis` isolation from application database `solar_nest` alongside Pub/Sub + BullMQ 5.13.0 on both PostgreSQL 15 and PostgreSQL 16.
 
 ## [0.2.0] - 2026-11-22
 
@@ -111,12 +122,12 @@ All notable changes to `pg_redis_core` are documented in this file.
 - **BullMQ 5.13.0 / Medusa Command Parity:**
   - Added `ZPOPMIN`, `ZPOPMAX`, `ZREMRANGEBYRANK`, `ZREMRANGEBYSCORE`, `LTRIM`, `LPOS`, `RPOPLPUSH`, `LMOVE`, `RENAME`, and `maxmemory_policy:noeviction` in `INFO` and `CONFIG GET`.
   - Added PostgreSQL extension upgrade script `sql/pg_redis_core--0.1.0--0.2.0.sql`.
-  - Added end-to-end Dockerized `bullmq@5.13.0` integration suite (`tests/clients/bullmq`).
+  - Added end-to-end BullMQ `5.13.0` integration coverage.
 
 ## [0.1.0] - 2026-11-22
 
 ### Added
-- Initial `pgrx` 0.11 PostgreSQL 15+ extension embedding a single-threaded Tokio RESP2/RESP3 TCP listener (`0.0.0.0:6379`).
+- Initial `pgrx` 0.11 PostgreSQL 15+ extension embedding a single-threaded Tokio RESP2/RESP3 TCP listener.
 - Catalog tables with `fillfactor = 80`: `pg_redis_strings`, `pg_redis_hashes`, `pg_redis_lists`, `pg_redis_zsets`.
 - `SPI_keepplan` prepared statement cache, pipelined transaction batching, `MULTI`/`EXEC`/`DISCARD`, in-process `moka` L1 hot-key cache, optional `UNLOGGED` WAL bypass, and `ctid`-batched TTL eviction.
-- Multi-language Dockerized verification suites (Python `FastAPI` + `redis-py`, Kotlin `Jedis`, Go `go-redis/v9`, raw TCP RESP, and `cargo pgrx test`/`run pg15`) plus MkDocs Material documentation.
+- Multi-language verification suites (Python `FastAPI` + `redis-py`, Kotlin `Jedis`, Go `go-redis/v9`, raw TCP RESP, and `cargo pgrx test`).

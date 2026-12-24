@@ -1,5 +1,5 @@
 use bytes::Bytes;
-use pgrx::prelude::*;
+use pgrx::datum::DatumWithOid;
 use pgrx::spi::{SpiClient, SpiResult};
 
 use crate::commands::keys;
@@ -137,7 +137,7 @@ pub fn cmd_zadd(
     }
 
     let rem = &args[i..];
-    if rem.is_empty() || rem.len() % 2 != 0 {
+    if rem.is_empty() || !rem.len().is_multiple_of(2) {
         return Ok(RespValue::syntax_err());
     }
     if incr && rem.len() != 2 {
@@ -148,7 +148,7 @@ pub fn cmd_zadd(
 
     // Validate all scores upfront before mutating
     let mut items = Vec::with_capacity(rem.len() / 2);
-    for pair in rem.chunks_exact(2) {
+    for pair in rem.as_chunks::<2>().0 {
         let Some(score) = parse_score(&pair[0]) else {
             return Ok(RespValue::not_float_err());
         };
@@ -172,14 +172,14 @@ pub fn cmd_zadd(
                 }
                 client.update(
                     "INSERT INTO pg_redis_zsets (db, key, member, score) VALUES ($1, $2, $3, $4) \
-                     ON CONFLICT (db, key, member) DO UPDATE SET score = EXCLUDED.score",
+                     ON CONFLICT (db, key, md5(member)) DO UPDATE SET score = EXCLUDED.score",
                     None,
-                    Some(vec![
-                        (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-                        (PgBuiltInOids::TEXTOID.oid(), key.clone().into_datum()),
-                        (PgBuiltInOids::TEXTOID.oid(), member.into_datum()),
-                        (PgBuiltInOids::FLOAT8OID.oid(), score_arg.into_datum()),
-                    ]),
+                    &[
+                        DatumWithOid::from(db),
+                        DatumWithOid::from(key.clone()),
+                        DatumWithOid::from(member),
+                        DatumWithOid::from(score_arg),
+                    ],
                 )?;
                 added_count += 1;
                 changed_count += 1;
@@ -222,14 +222,9 @@ pub fn cmd_zadd(
 
                 if new_score != old_score {
                     client.update(
-                        "UPDATE pg_redis_zsets SET score = $4 WHERE db = $1 AND key = $2 AND member = $3",
+                        "UPDATE pg_redis_zsets SET score = $4 WHERE db = $1 AND key = $2 AND md5(member) = md5($3) AND member = $3",
                         None,
-                        Some(vec![
-                            (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-                            (PgBuiltInOids::TEXTOID.oid(), key.clone().into_datum()),
-                            (PgBuiltInOids::TEXTOID.oid(), member.into_datum()),
-                            (PgBuiltInOids::FLOAT8OID.oid(), new_score.into_datum()),
-                        ]),
+                        &[DatumWithOid::from(db), DatumWithOid::from(key.clone()), DatumWithOid::from(member), DatumWithOid::from(new_score)],
                     )?;
                     changed_count += 1;
                 }
@@ -264,16 +259,20 @@ fn get_member_score(
         Some(p) => client.select(
             &p.zset_score,
             None,
-            Some(vec![db.into_datum(), key.into_datum(), member.into_datum()]),
+            &[
+                DatumWithOid::from(db),
+                DatumWithOid::from(key),
+                DatumWithOid::from(member),
+            ],
         )?,
         None => client.select(
             SQL_ZSET_SCORE,
             None,
-            Some(vec![
-                (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-                (PgBuiltInOids::TEXTOID.oid(), key.into_datum()),
-                (PgBuiltInOids::TEXTOID.oid(), member.into_datum()),
-            ]),
+            &[
+                DatumWithOid::from(db),
+                DatumWithOid::from(key),
+                DatumWithOid::from(member),
+            ],
         )?,
     };
     if table.is_empty() {
@@ -315,13 +314,9 @@ pub fn cmd_zrem(client: &mut SpiClient, db: i16, args: &[Bytes]) -> SpiResult<Re
     for raw_member in &args[2..] {
         let member = as_str(raw_member);
         let res = client.update(
-            "DELETE FROM pg_redis_zsets WHERE db = $1 AND key = $2 AND member = $3",
+            "DELETE FROM pg_redis_zsets WHERE db = $1 AND key = $2 AND md5(member) = md5($3) AND member = $3",
             None,
-            Some(vec![
-                (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-                (PgBuiltInOids::TEXTOID.oid(), key.clone().into_datum()),
-                (PgBuiltInOids::TEXTOID.oid(), member.into_datum()),
-            ]),
+            &[DatumWithOid::from(db), DatumWithOid::from(key.clone()), DatumWithOid::from(member)],
         )?;
         removed += res.len() as i64;
     }
@@ -345,10 +340,7 @@ pub fn cmd_zcard(client: &SpiClient, db: i16, args: &[Bytes]) -> SpiResult<RespV
         .select(
             "SELECT COUNT(*)::BIGINT FROM pg_redis_zsets WHERE db = $1 AND key = $2",
             None,
-            Some(vec![
-                (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-                (PgBuiltInOids::TEXTOID.oid(), key.into_datum()),
-            ]),
+            &[DatumWithOid::from(db), DatumWithOid::from(key)],
         )?
         .first()
         .get_one::<i64>()?
@@ -392,11 +384,11 @@ pub fn cmd_zrank(client: &SpiClient, db: i16, args: &[Bytes], rev: bool) -> SpiR
     let table = client.select(
         &sql,
         None,
-        Some(vec![
-            (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-            (PgBuiltInOids::TEXTOID.oid(), key.into_datum()),
-            (PgBuiltInOids::TEXTOID.oid(), member.into_datum()),
-        ]),
+        &[
+            DatumWithOid::from(db),
+            DatumWithOid::from(key),
+            DatumWithOid::from(member),
+        ],
     )?;
 
     if table.is_empty() {
@@ -442,14 +434,14 @@ pub fn cmd_zincrby(
 
     client.update(
         "INSERT INTO pg_redis_zsets (db, key, member, score) VALUES ($1, $2, $3, $4) \
-         ON CONFLICT (db, key, member) DO UPDATE SET score = EXCLUDED.score",
+         ON CONFLICT (db, key, md5(member)) DO UPDATE SET score = EXCLUDED.score",
         None,
-        Some(vec![
-            (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-            (PgBuiltInOids::TEXTOID.oid(), key.clone().into_datum()),
-            (PgBuiltInOids::TEXTOID.oid(), member.into_datum()),
-            (PgBuiltInOids::FLOAT8OID.oid(), next.into_datum()),
-        ]),
+        &[
+            DatumWithOid::from(db),
+            DatumWithOid::from(key.clone()),
+            DatumWithOid::from(member),
+            DatumWithOid::from(next),
+        ],
     )?;
 
     mutated_keys.push((db, key));
@@ -536,10 +528,7 @@ pub fn cmd_zrange(
         .select(
             "SELECT COUNT(*)::BIGINT FROM pg_redis_zsets WHERE db = $1 AND key = $2",
             None,
-            Some(vec![
-                (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-                (PgBuiltInOids::TEXTOID.oid(), key.clone().into_datum()),
-            ]),
+            &[DatumWithOid::from(db), DatumWithOid::from(key.clone())],
         )?
         .first()
         .get_one::<i64>()?
@@ -586,12 +575,12 @@ pub fn cmd_zrange(
     let table = client.select(
         &sql,
         None,
-        Some(vec![
-            (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-            (PgBuiltInOids::TEXTOID.oid(), key.into_datum()),
-            (PgBuiltInOids::INT8OID.oid(), start.into_datum()),
-            (PgBuiltInOids::INT8OID.oid(), count.into_datum()),
-        ]),
+        &[
+            DatumWithOid::from(db),
+            DatumWithOid::from(key),
+            DatumWithOid::from(start),
+            DatumWithOid::from(count),
+        ],
     )?;
 
     format_zset_rows(table, withscores)
@@ -690,10 +679,7 @@ fn query_zrange_by_score(
     let table = client.select(
         &sql,
         None,
-        Some(vec![
-            (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-            (PgBuiltInOids::TEXTOID.oid(), key.into_datum()),
-        ]),
+        &[DatumWithOid::from(db), DatumWithOid::from(key)],
     )?;
 
     let mut matched: Vec<(Bytes, f64)> = Vec::new();
@@ -751,10 +737,7 @@ pub fn cmd_zcount(client: &SpiClient, db: i16, args: &[Bytes]) -> SpiResult<Resp
     let table = client.select(
         "SELECT score FROM pg_redis_zsets WHERE db = $1 AND key = $2",
         None,
-        Some(vec![
-            (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-            (PgBuiltInOids::TEXTOID.oid(), key.into_datum()),
-        ]),
+        &[DatumWithOid::from(db), DatumWithOid::from(key)],
     )?;
 
     let mut count: i64 = 0;
@@ -767,10 +750,7 @@ pub fn cmd_zcount(client: &SpiClient, db: i16, args: &[Bytes]) -> SpiResult<Resp
     Ok(RespValue::Integer(count))
 }
 
-fn format_zset_rows(
-    table: pgrx::spi::SpiTupleTable<'_>,
-    withscores: bool,
-) -> SpiResult<RespValue> {
+fn format_zset_rows(table: pgrx::spi::SpiTupleTable<'_>, withscores: bool) -> SpiResult<RespValue> {
     if withscores {
         let mut pairs = Vec::with_capacity(table.len());
         for row in table {
@@ -806,7 +786,9 @@ pub fn cmd_zpop(
             return Ok(RespValue::not_integer_err());
         };
         if c < 0 {
-            return Ok(RespValue::err("ERR value is out of range, must be positive"));
+            return Ok(RespValue::err(
+                "ERR value is out of range, must be positive",
+            ));
         }
         c
     } else {
@@ -829,18 +811,18 @@ pub fn cmd_zpop(
             WHERE db = $1 AND key = $2 ORDER BY {order} LIMIT $3 \
         ) \
         DELETE FROM pg_redis_zsets z USING popped p \
-        WHERE z.db = p.db AND z.key = p.key AND z.member = p.member \
+        WHERE z.db = p.db AND z.key = p.key AND md5(z.member) = md5(p.member) AND z.member = p.member \
         RETURNING z.member, z.score"
     );
 
     let table = client.update(
         &sql,
         None,
-        Some(vec![
-            (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-            (PgBuiltInOids::TEXTOID.oid(), key.clone().into_datum()),
-            (PgBuiltInOids::INT8OID.oid(), count.into_datum()),
-        ]),
+        &[
+            DatumWithOid::from(db),
+            DatumWithOid::from(key.clone()),
+            DatumWithOid::from(count),
+        ],
     )?;
 
     let mut pairs: Vec<(Bytes, f64)> = Vec::with_capacity(table.len());
@@ -891,7 +873,7 @@ pub fn try_bzpop_once(
             WHERE db = $1 AND key = $2 ORDER BY {order} LIMIT 1 \
         ) \
         DELETE FROM pg_redis_zsets z USING popped p \
-        WHERE z.db = p.db AND z.key = p.key AND z.member = p.member \
+        WHERE z.db = p.db AND z.key = p.key AND md5(z.member) = md5(p.member) AND z.member = p.member \
         RETURNING z.member, z.score"
     );
 
@@ -902,10 +884,7 @@ pub fn try_bzpop_once(
         let table = client.update(
             &sql,
             None,
-            Some(vec![
-                (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-                (PgBuiltInOids::TEXTOID.oid(), key.clone().into_datum()),
-            ]),
+            &[DatumWithOid::from(db), DatumWithOid::from(key.clone())],
         )?;
         if !table.is_empty() {
             let row = table.first();
@@ -924,7 +903,11 @@ pub fn try_bzpop_once(
 }
 
 /// `ZREMRANGEBYRANK key start stop`
-pub fn cmd_zremrangebyrank(client: &mut SpiClient, db: i16, args: &[Bytes]) -> SpiResult<RespValue> {
+pub fn cmd_zremrangebyrank(
+    client: &mut SpiClient,
+    db: i16,
+    args: &[Bytes],
+) -> SpiResult<RespValue> {
     if args.len() != 4 {
         return Ok(RespValue::wrong_arity("zremrangebyrank"));
     }
@@ -944,10 +927,7 @@ pub fn cmd_zremrangebyrank(client: &mut SpiClient, db: i16, args: &[Bytes]) -> S
         .select(
             "SELECT COUNT(*)::BIGINT FROM pg_redis_zsets WHERE db = $1 AND key = $2",
             None,
-            Some(vec![
-                (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-                (PgBuiltInOids::TEXTOID.oid(), key.clone().into_datum()),
-            ]),
+            &[DatumWithOid::from(db), DatumWithOid::from(key.clone())],
         )?
         .first()
         .get_one::<i64>()?
@@ -978,14 +958,9 @@ pub fn cmd_zremrangebyrank(client: &mut SpiClient, db: i16, args: &[Bytes]) -> S
             OFFSET $3 LIMIT $4 \
         ) \
         DELETE FROM pg_redis_zsets z USING target t \
-        WHERE z.db = t.db AND z.key = t.key AND z.member = t.member",
+        WHERE z.db = t.db AND z.key = t.key AND md5(z.member) = md5(t.member) AND z.member = t.member",
         None,
-        Some(vec![
-            (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-            (PgBuiltInOids::TEXTOID.oid(), key.clone().into_datum()),
-            (PgBuiltInOids::INT8OID.oid(), start.into_datum()),
-            (PgBuiltInOids::INT8OID.oid(), count.into_datum()),
-        ]),
+        &[DatumWithOid::from(db), DatumWithOid::from(key.clone()), DatumWithOid::from(start), DatumWithOid::from(count)],
     )?;
 
     let removed = res.len() as i64;
@@ -1020,10 +995,7 @@ pub fn cmd_zremrangebyscore(
     let table = client.select(
         "SELECT member, score FROM pg_redis_zsets WHERE db = $1 AND key = $2",
         None,
-        Some(vec![
-            (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-            (PgBuiltInOids::TEXTOID.oid(), key.clone().into_datum()),
-        ]),
+        &[DatumWithOid::from(db), DatumWithOid::from(key.clone())],
     )?;
 
     let mut to_remove = Vec::new();
@@ -1038,13 +1010,9 @@ pub fn cmd_zremrangebyscore(
     let mut removed: i64 = 0;
     for member in to_remove {
         let res = client.update(
-            "DELETE FROM pg_redis_zsets WHERE db = $1 AND key = $2 AND member = $3",
+            "DELETE FROM pg_redis_zsets WHERE db = $1 AND key = $2 AND md5(member) = md5($3) AND member = $3",
             None,
-            Some(vec![
-                (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-                (PgBuiltInOids::TEXTOID.oid(), key.clone().into_datum()),
-                (PgBuiltInOids::TEXTOID.oid(), member.into_datum()),
-            ]),
+            &[DatumWithOid::from(db), DatumWithOid::from(key.clone()), DatumWithOid::from(member)],
         )?;
         removed += res.len() as i64;
     }
@@ -1070,7 +1038,6 @@ pub fn cmd_zscan(client: &SpiClient, db: i16, args: &[Bytes]) -> SpiResult<RespV
     }
 
     let mut pattern: Option<String> = None;
-    let mut count: usize = 10;
 
     let mut i = 3;
     while i < args.len() {
@@ -1093,7 +1060,6 @@ pub fn cmd_zscan(client: &SpiClient, db: i16, args: &[Bytes]) -> SpiResult<RespV
                 if c <= 0 {
                     return Ok(RespValue::syntax_err());
                 }
-                count = c as usize;
                 i += 2;
             }
             _ => return Ok(RespValue::syntax_err()),
@@ -1110,10 +1076,7 @@ pub fn cmd_zscan(client: &SpiClient, db: i16, args: &[Bytes]) -> SpiResult<RespV
     let table = client.select(
         "SELECT member, score FROM pg_redis_zsets WHERE db = $1 AND key = $2 ORDER BY score ASC, member ASC",
         None,
-        Some(vec![
-            (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-            (PgBuiltInOids::TEXTOID.oid(), key.into_datum()),
-        ]),
+        &[DatumWithOid::from(db), DatumWithOid::from(key)],
     )?;
 
     let mut entries: Vec<(String, f64)> = Vec::with_capacity(table.len());
@@ -1123,25 +1086,19 @@ pub fn cmd_zscan(client: &SpiClient, db: i16, args: &[Bytes]) -> SpiResult<RespV
         entries.push((m, s));
     }
 
-    let start = cursor as usize;
-    let end = (start + count).min(entries.len());
-    let next_cursor = if end >= entries.len() { 0 } else { end };
-
     let mut batch = Vec::new();
-    if start < entries.len() {
-        for (m, s) in &entries[start..end] {
-            if let Some(ref pat) = pattern {
-                if !keys::glob_match(pat, m) {
-                    continue;
-                }
+    for (m, s) in &entries {
+        if let Some(ref pat) = pattern {
+            if !keys::glob_match(pat, m) {
+                continue;
             }
-            batch.push(RespValue::bulk(m.clone()));
-            batch.push(RespValue::bulk(format_score(*s)));
         }
+        batch.push(RespValue::bulk(m.clone()));
+        batch.push(RespValue::bulk(format_score(*s)));
     }
 
     Ok(RespValue::Array(vec![
-        RespValue::bulk(next_cursor.to_string()),
+        RespValue::bulk("0"),
         RespValue::Array(batch),
     ]))
 }

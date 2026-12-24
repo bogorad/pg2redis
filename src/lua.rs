@@ -3,15 +3,17 @@ use mlua::{
     Function, HookTriggers, LightUserData, Lua, LuaOptions, MultiValue, RegistryKey,
     Result as LuaResult, StdLib, Table, Value as LuaValue, VmState,
 };
+use pgrx::pg_sys;
 use pgrx::spi::SpiClient;
 use rmpv::Value as MsgPackValue;
 use serde_json::{Map as JsonMap, Number as JsonNumber, Value as JsonValue};
 use sha1::{Digest, Sha1};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fmt::Write as _;
 use std::io::Cursor;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use crate::cache::L1Cache;
@@ -60,10 +62,12 @@ pub struct LuaEngine {
 impl LuaEngine {
     pub fn new() -> Result<Self, String> {
         let safe_libs = StdLib::TABLE | StdLib::STRING | StdLib::MATH;
-        let lua =
-            Lua::new_with(safe_libs, LuaOptions::default()).map_err(|e| e.to_string())?;
+        let lua = Lua::new_with(safe_libs, LuaOptions::default()).map_err(|e| e.to_string())?;
         sandbox_lua_globals(&lua).map_err(|e| e.to_string())?;
         install_redis_globals(&lua).map_err(|e| e.to_string())?;
+        let pcall: Function = lua.globals().get("pcall").map_err(|e| e.to_string())?;
+        lua.set_named_registry_value("pg_redis_pcall", pcall)
+            .map_err(|e| e.to_string())?;
         Ok(Self {
             lua,
             scripts: RefCell::new(HashMap::new()),
@@ -150,6 +154,60 @@ impl LuaEngine {
         conn: &mut ConnectionState,
         mutated_keys: &mut Vec<(i16, String)>,
     ) -> RespValue {
+        let mutated_len = mutated_keys.len();
+        let subtransaction_name = c"pg_redis_lua";
+        unsafe {
+            // pgrx runs `select` with the old snapshot while the current (sub)transaction has no ID.
+            let parent_wrote =
+                pg_sys::GetCurrentTransactionIdIfAny() != pg_sys::TransactionId::INVALID;
+            pg_sys::BeginInternalSubTransaction(subtransaction_name.as_ptr());
+            if parent_wrote {
+                pg_sys::GetCurrentTransactionId();
+            }
+        }
+
+        let result = self.evalsha_unprotected(
+            sha,
+            keys,
+            argv,
+            client,
+            plans,
+            cache,
+            pubsub,
+            conn,
+            mutated_keys,
+        );
+
+        if matches!(result, RespValue::Error(_)) {
+            unsafe {
+                pg_sys::RollbackAndReleaseCurrentSubTransaction();
+            }
+            mutated_keys.truncate(mutated_len);
+            if let Some(c) = cache {
+                c.clear();
+                c.maintain();
+            }
+        } else {
+            unsafe {
+                pg_sys::ReleaseCurrentSubTransaction();
+            }
+        }
+
+        result
+    }
+
+    fn evalsha_unprotected(
+        &self,
+        sha: &str,
+        keys: &[Bytes],
+        argv: &[Bytes],
+        client: &mut SpiClient,
+        plans: Option<&PreparedPlans>,
+        cache: Option<&L1Cache>,
+        pubsub: Option<&PubSubHub>,
+        conn: &mut ConnectionState,
+        mutated_keys: &mut Vec<(i16, String)>,
+    ) -> RespValue {
         let sha_lower = sha.to_ascii_lowercase();
         let func: Function = {
             let scripts = self.scripts.borrow();
@@ -197,12 +255,15 @@ impl LuaEngine {
         }
 
         let limit_ms = config::lua_time_limit_ms();
+        let timed_out = Rc::new(Cell::new(false));
         let _hook_guard = if limit_ms > 0 {
             let deadline = Instant::now() + Duration::from_millis(limit_ms);
+            let timed_out_hook = Rc::clone(&timed_out);
             self.lua.set_hook(
                 HookTriggers::new().every_nth_instruction(10_000),
                 move |_lua, _debug| {
                     if Instant::now() >= deadline {
+                        timed_out_hook.set(true);
                         Err(mlua::Error::RuntimeError(
                             "ERR Lua script exceeded time limit".to_string(),
                         ))
@@ -218,6 +279,28 @@ impl LuaEngine {
 
         let exec_result: LuaResult<RespValue> = self.lua.scope(|scope| {
             let redis_tbl: Table = globals.get("redis")?;
+            let original_pcall: Function = lua_registry_pcall(&self.lua)?;
+            let inner_pcall = original_pcall.clone();
+            let timed_out_pcall = Rc::clone(&timed_out);
+            let guarded_pcall = scope.create_function(move |lua, arguments: MultiValue| {
+                let result = inner_pcall.call::<MultiValue>(arguments)?;
+                if timed_out_pcall.get() {
+                    return Err(mlua::Error::RuntimeError(
+                        "ERR Lua script exceeded time limit".to_string(),
+                    ));
+                }
+                // Like Redis, give a failed redis.call to the script as text.
+                result
+                    .into_iter()
+                    .map(|value| match value {
+                        LuaValue::Error(e) => {
+                            Ok(LuaValue::String(lua.create_string(clean_lua_error(&e))?))
+                        }
+                        other => Ok(other),
+                    })
+                    .collect::<LuaResult<MultiValue>>()
+            })?;
+            globals.raw_set("pcall", guarded_pcall)?;
 
             let make_caller = |raise_on_err: bool| {
                 let ctx_ref = &ctx_cell;
@@ -270,7 +353,9 @@ impl LuaEngine {
             redis_tbl.raw_set("call", call_fn)?;
             redis_tbl.raw_set("pcall", pcall_fn)?;
 
-            let lua_ret: LuaValue = func.call(())?;
+            let lua_ret_result: LuaResult<LuaValue> = func.call(());
+            let _ = globals.raw_set("pcall", original_pcall);
+            let lua_ret = lua_ret_result?;
             let resp_ret = lua_to_resp(lua_ret)?;
 
             let _ = redis_tbl.raw_set("call", LuaValue::Nil);
@@ -287,6 +372,10 @@ impl LuaEngine {
             }
         }
     }
+}
+
+fn lua_registry_pcall(lua: &Lua) -> LuaResult<Function> {
+    lua.named_registry_value("pg_redis_pcall")
 }
 
 fn clean_lua_error(err: &mlua::Error) -> String {
@@ -364,6 +453,16 @@ fn resp_to_lua(lua: &Lua, value: RespValue) -> LuaResult<LuaValue> {
             let t = lua.create_table_with_capacity(items.len(), 0)?;
             for (i, item) in items.into_iter().enumerate() {
                 t.raw_set((i + 1) as i64, resp_to_lua(lua, item)?)?;
+            }
+            Ok(LuaValue::Table(t))
+        }
+        RespValue::KeyedArray(pairs) => {
+            let t = lua.create_table_with_capacity(pairs.len(), 0)?;
+            for (i, (k, v)) in pairs.into_iter().enumerate() {
+                let pair = lua.create_table_with_capacity(2, 0)?;
+                pair.raw_set(1, resp_to_lua(lua, k)?)?;
+                pair.raw_set(2, resp_to_lua(lua, v)?)?;
+                t.raw_set((i + 1) as i64, pair)?;
             }
             Ok(LuaValue::Table(t))
         }
@@ -515,9 +614,8 @@ fn install_redis_globals(lua: &Lua) -> LuaResult<()> {
             let mut buf = Vec::new();
             for val in args {
                 let mp = lua_to_msgpack(val)?;
-                rmpv::encode::write_value(&mut buf, &mp).map_err(|e| {
-                    mlua::Error::RuntimeError(format!("cmsgpack.pack error: {e}"))
-                })?;
+                rmpv::encode::write_value(&mut buf, &mp)
+                    .map_err(|e| mlua::Error::RuntimeError(format!("cmsgpack.pack error: {e}")))?;
             }
             lua.create_string(&buf)
         })?,
@@ -763,8 +861,14 @@ fn msgpack_to_lua(lua: &Lua, val: MsgPackValue) -> LuaResult<LuaValue> {
 
 fn install_bit_lib(lua: &Lua, globals: &Table) -> LuaResult<()> {
     let bit = lua.create_table()?;
-    bit.raw_set("tobit", lua.create_function(|_, x: f64| Ok(x as i32 as i64))?)?;
-    bit.raw_set("bnot", lua.create_function(|_, x: f64| Ok((!(x as i32)) as i64))?)?;
+    bit.raw_set(
+        "tobit",
+        lua.create_function(|_, x: f64| Ok(x as i32 as i64))?,
+    )?;
+    bit.raw_set(
+        "bnot",
+        lua.create_function(|_, x: f64| Ok((!(x as i32)) as i64))?,
+    )?;
     bit.raw_set(
         "band",
         lua.create_function(|_, args: MultiValue| {

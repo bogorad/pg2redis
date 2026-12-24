@@ -61,7 +61,9 @@ impl ClientStream {
     }
 }
 
-async fn accept_optional(listener: &Option<TcpListener>) -> std::io::Result<(TcpStream, SocketAddr)> {
+async fn accept_optional(
+    listener: &Option<TcpListener>,
+) -> std::io::Result<(TcpStream, SocketAddr)> {
     match listener {
         Some(l) => l.accept().await,
         None => std::future::pending().await,
@@ -94,7 +96,7 @@ pub fn register_background_worker() {
 
 #[pg_guard]
 #[no_mangle]
-pub extern "C" fn pg_redis_bgworker_main(_arg: pg_sys::Datum) {
+pub extern "C-unwind" fn pg_redis_bgworker_main(_arg: pg_sys::Datum) {
     BackgroundWorker::attach_signal_handlers(SignalWakeFlags::SIGHUP | SignalWakeFlags::SIGTERM);
 
     let dbname = config::database();
@@ -145,10 +147,10 @@ pub extern "C" fn pg_redis_bgworker_main(_arg: pg_sys::Datum) {
     for _ in 0..10 {
         if should_shutdown() {
             pgrx::log!("pg_redis_core: SIGTERM received during startup, exiting");
-            return;
+            unsafe { pg_sys::proc_exit(1) }
         }
         let exists = BackgroundWorker::transaction(|| {
-            Spi::connect(|client| storage::tables_exist(&client).unwrap_or(false))
+            Spi::connect(|client| storage::tables_exist(client).unwrap_or(false))
         });
         if exists {
             schema_ready = true;
@@ -158,24 +160,24 @@ pub extern "C" fn pg_redis_bgworker_main(_arg: pg_sys::Datum) {
         if !BackgroundWorker::wait_latch(Some(Duration::from_millis(100))) {
             SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
             pgrx::log!("pg_redis_core: SIGTERM received during startup wait, exiting");
-            return;
+            unsafe { pg_sys::proc_exit(1) }
         }
     }
 
     if should_shutdown() {
         pgrx::log!("pg_redis_core: SIGTERM received before schema init, exiting");
-        return;
+        unsafe { pg_sys::proc_exit(1) }
     }
 
+    let unlogged = config::unlogged();
+    let res: Result<(), pgrx::spi::Error> = BackgroundWorker::transaction(|| {
+        Spi::connect_mut(|client| storage::ensure_schema(client, unlogged))
+    });
+    if let Err(e) = res {
+        pgrx::warning!("pg_redis_core: failed to ensure catalog schema: {}", e);
+        unsafe { pg_sys::proc_exit(1) }
+    }
     if !schema_ready {
-        let unlogged = config::unlogged();
-        let res: Result<(), pgrx::spi::Error> = BackgroundWorker::transaction(|| {
-            Spi::connect(|mut client| storage::ensure_schema(&mut client, unlogged))
-        });
-        if let Err(e) = res {
-            pgrx::warning!("pg_redis_core: failed to ensure catalog schema: {}", e);
-            return;
-        }
         pgrx::log!(
             "pg_redis_core: auto-provisioned catalog tables (unlogged={})",
             unlogged
@@ -184,13 +186,12 @@ pub extern "C" fn pg_redis_bgworker_main(_arg: pg_sys::Datum) {
 
     if should_shutdown() {
         pgrx::log!("pg_redis_core: SIGTERM received before preparing plans, exiting");
-        return;
+        unsafe { pg_sys::proc_exit(1) }
     }
 
     // Prepare reusable SPI query plans kept across transactions (RFC §5.3)
-    let prep_res: Result<PreparedPlans, pgrx::spi::Error> = BackgroundWorker::transaction(|| {
-        Spi::connect(|client| PreparedPlans::prepare_all(&client))
-    });
+    let prep_res: Result<PreparedPlans, pgrx::spi::Error> =
+        BackgroundWorker::transaction(|| Spi::connect(PreparedPlans::prepare_all));
     let plans: Rc<Option<PreparedPlans>> = match prep_res {
         Ok(p) => {
             pgrx::log!("pg_redis_core: prepared SPI query plans initialized");
@@ -219,7 +220,7 @@ pub extern "C" fn pg_redis_bgworker_main(_arg: pg_sys::Datum) {
 
     if should_shutdown() {
         pgrx::log!("pg_redis_core: SIGTERM received before starting Tokio runtime, exiting");
-        return;
+        unsafe { pg_sys::proc_exit(1) }
     }
 
     let cache = Rc::new(L1Cache::new(config::cache_capacity()));
@@ -253,7 +254,10 @@ pub extern "C" fn pg_redis_bgworker_main(_arg: pg_sys::Datum) {
                     pgrx::log!("pg_redis_core: RESP plain TCP server listening on {}", target);
                     Some(l)
                 }
-                None => return,
+                None => {
+                    SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+                    return;
+                },
             },
             None => None,
         };
@@ -268,7 +272,10 @@ pub extern "C" fn pg_redis_bgworker_main(_arg: pg_sys::Datum) {
                     );
                     Some(l)
                 }
-                None => return,
+                None => {
+                    SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+                    return;
+                },
             },
             None => None,
         };
@@ -288,6 +295,9 @@ pub extern "C" fn pg_redis_bgworker_main(_arg: pg_sys::Datum) {
 
             loop {
                 signal_tick.tick().await;
+                if unsafe { !pg_sys::PostmasterIsAliveInternal() } {
+                    unsafe { pg_sys::proc_exit(1) }
+                }
                 cache_house.maintain();
                 // Flush pending relation stats (n_tup_ins/upd/del, n_dead_tup) to PostgreSQL's
                 // stats collector so autovacuum and autoanalyze see RESP and TTL sweep churn.
@@ -305,7 +315,7 @@ pub extern "C" fn pg_redis_bgworker_main(_arg: pg_sys::Datum) {
 
                 if BackgroundWorker::sighup_received() {
                     unsafe {
-                        pg_sys::ProcessConfigFile(pg_sys::GucContext_PGC_SIGHUP);
+                        pg_sys::ProcessConfigFile(pg_sys::GucContext::PGC_SIGHUP);
                     }
                     // Don't resurrect stale entries when re-enabling the cache.
                     cache_house.clear();
@@ -345,12 +355,12 @@ pub extern "C" fn pg_redis_bgworker_main(_arg: pg_sys::Datum) {
                 };
                 let plans_guard = AssertUnwindSafe(plans_evict.as_ref().as_ref());
                 let result = storage::run_worker_transaction(move || {
-                    Spi::connect(|mut client| -> pgrx::spi::SpiResult<_> {
-                        let batch = storage::evict_expired_batch(&mut client, *plans_guard)?;
-                        let lag = storage::expiry_lag(&client)?;
+                    Spi::connect_mut(|client| -> pgrx::spi::SpiResult<_> {
+                        let batch = storage::evict_expired_batch(client, *plans_guard)?;
+                        let lag = storage::expiry_lag(client)?;
                         let trimmed = match scope.as_ref() {
                             Some(policy) => {
-                                let keys = storage::trim_disposable(&mut client, policy)?;
+                                let keys = storage::trim_disposable(client, policy)?;
                                 Some((policy.db, keys))
                             }
                             None => None,
@@ -496,6 +506,14 @@ pub extern "C" fn pg_redis_bgworker_main(_arg: pg_sys::Datum) {
         drop(tls_listener);
         pgrx::log!("pg_redis_core: RESP background worker stopped cleanly");
     }));
+
+    // A worker terminated by an operator must restart. PostgreSQL ignores this
+    // restart request while the postmaster itself is shutting down.
+    if SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
+        unsafe {
+            pg_sys::proc_exit(1);
+        }
+    }
 }
 
 async fn bind_with_retry(addr: &str) -> Option<TcpListener> {
@@ -719,8 +737,8 @@ async fn handle_connection(
                 // Re-check connection mode in case the preceding batch entered MULTI,
                 // de-authenticated (RESET), or entered subscribed mode.
                 let now_unauth = config::requirepass().is_some() && !conn.authenticated;
-                let now_sub_resp2 = conn.protocol == RespVersion::Resp2
-                    && pubsub.subscription_count(client_id) > 0;
+                let now_sub_resp2 =
+                    conn.protocol == RespVersion::Resp2 && pubsub.subscription_count(client_id) > 0;
                 if conn.in_multi || now_unauth || now_sub_resp2 {
                     pending_batch.push(cmd_args);
                     continue;
@@ -815,14 +833,23 @@ async fn execute_blocking_command(
             } else {
                 Some(tokio::time::Instant::now() + Duration::from_secs_f64(timeout_secs))
             };
-            wait_for_keys(db, &keys, deadline, stream, notifier, shutdown_rx, kill_rx, || {
-                let keys_guard = AssertUnwindSafe(&keys);
-                BackgroundWorker::transaction(move || {
-                    Spi::connect(|mut client| {
-                        zsets::try_bzpop_once(&mut client, db, *keys_guard, is_max).unwrap_or(None)
+            wait_for_keys(
+                db,
+                &keys,
+                deadline,
+                stream,
+                notifier,
+                shutdown_rx,
+                kill_rx,
+                || {
+                    let keys_guard = AssertUnwindSafe(&keys);
+                    BackgroundWorker::transaction(move || {
+                        Spi::connect_mut(|client| {
+                            zsets::try_bzpop_once(client, db, *keys_guard, is_max).unwrap_or(None)
+                        })
                     })
-                })
-            })
+                },
+            )
             .await
         }
         BlockingCommand::BLPop {
@@ -835,14 +862,23 @@ async fn execute_blocking_command(
             } else {
                 Some(tokio::time::Instant::now() + Duration::from_secs_f64(timeout_secs))
             };
-            wait_for_keys(db, &keys, deadline, stream, notifier, shutdown_rx, kill_rx, || {
-                let keys_guard = AssertUnwindSafe(&keys);
-                BackgroundWorker::transaction(move || {
-                    Spi::connect(|mut client| {
-                        lists::try_blpop_once(&mut client, db, *keys_guard, is_right).unwrap_or(None)
+            wait_for_keys(
+                db,
+                &keys,
+                deadline,
+                stream,
+                notifier,
+                shutdown_rx,
+                kill_rx,
+                || {
+                    let keys_guard = AssertUnwindSafe(&keys);
+                    BackgroundWorker::transaction(move || {
+                        Spi::connect_mut(|client| {
+                            lists::try_blpop_once(client, db, *keys_guard, is_right).unwrap_or(None)
+                        })
                     })
-                })
-            })
+                },
+            )
             .await
         }
         BlockingCommand::XReadBlock { req } => {
@@ -851,7 +887,7 @@ async fn execute_blocking_command(
                 let req_guard = AssertUnwindSafe(&req.streams);
                 BackgroundWorker::transaction(move || {
                     Spi::connect(|client| {
-                        streams::resolve_xread_ids(&client, db, *req_guard)
+                        streams::resolve_xread_ids(client, db, *req_guard)
                             .unwrap_or_else(|e| Err(RespValue::err(format!("ERR SPI error: {e}"))))
                     })
                 })
@@ -872,15 +908,24 @@ async fn execute_blocking_command(
             let keys: Vec<String> = resolved.iter().map(|(k, _, _)| k.clone()).collect();
             let count = req.count;
 
-            wait_for_keys(db, &keys, deadline, stream, notifier, shutdown_rx, kill_rx, || {
-                let res_guard = AssertUnwindSafe(&resolved);
-                BackgroundWorker::transaction(move || {
-                    Spi::connect(|client| {
-                        streams::execute_xread_resolved(&client, db, *res_guard, count)
-                            .unwrap_or(None)
+            wait_for_keys(
+                db,
+                &keys,
+                deadline,
+                stream,
+                notifier,
+                shutdown_rx,
+                kill_rx,
+                || {
+                    let res_guard = AssertUnwindSafe(&resolved);
+                    BackgroundWorker::transaction(move || {
+                        Spi::connect(|client| {
+                            streams::execute_xread_resolved(client, db, *res_guard, count)
+                                .unwrap_or(None)
+                        })
                     })
-                })
-            })
+                },
+            )
             .await
         }
     }
@@ -912,8 +957,8 @@ where
         let now = tokio::time::Instant::now();
         let poll_wait = match deadline {
             Some(dl) if now >= dl => break RespValue::Null,
-            Some(dl) => (dl - now).min(Duration::from_millis(250)),
-            None => Duration::from_millis(250),
+            Some(dl) => (dl - now).min(Duration::from_secs(5)),
+            None => Duration::from_secs(5),
         };
 
         // Register future BEFORE re-checking to avoid lost wakeups
@@ -978,9 +1023,7 @@ where
     result
 }
 
-async fn wait_any_pinned<F: std::future::Future>(
-    mut futs: Vec<std::pin::Pin<Box<F>>>,
-) -> usize {
+async fn wait_any_pinned<F: std::future::Future>(mut futs: Vec<std::pin::Pin<Box<F>>>) -> usize {
     std::future::poll_fn(|cx| {
         for (idx, fut) in futs.iter_mut().enumerate() {
             if fut.as_mut().poll(cx).is_ready() {

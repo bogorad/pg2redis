@@ -1,15 +1,15 @@
 use pgrx::guc::{GucContext, GucFlags, GucRegistry, GucSetting};
-use std::ffi::CStr;
+use std::ffi::CString;
 
-pub static BIND_ADDRESS: GucSetting<Option<&'static CStr>> =
-    GucSetting::<Option<&'static CStr>>::new(Some(c"0.0.0.0"));
+pub static BIND_ADDRESS: GucSetting<Option<CString>> =
+    GucSetting::<Option<CString>>::new(Some(c"127.0.0.1"));
 
 pub static PORT: GucSetting<i32> = GucSetting::<i32>::new(6379);
 
-pub static DATABASE: GucSetting<Option<&'static CStr>> =
-    GucSetting::<Option<&'static CStr>>::new(Some(c"postgres"));
+pub static DATABASE: GucSetting<Option<CString>> =
+    GucSetting::<Option<CString>>::new(Some(c"postgres"));
 
-pub static UNLOGGED: GucSetting<bool> = GucSetting::<bool>::new(false);
+pub static UNLOGGED: GucSetting<bool> = GucSetting::<bool>::new(true);
 
 pub static CACHE_ENABLED: GucSetting<bool> = GucSetting::<bool>::new(true);
 
@@ -19,16 +19,14 @@ pub static CACHE_MAX_BYTES: GucSetting<i32> = GucSetting::<i32>::new(67_108_864)
 pub static EVICTION_MAX_BATCHES: GucSetting<i32> = GucSetting::<i32>::new(4);
 static DISPOSABLE_DB: GucSetting<i32> = GucSetting::<i32>::new(0);
 static DISPOSABLE_MAX_KEYS: GucSetting<i32> = GucSetting::<i32>::new(0);
-static DISPOSABLE_PREFIX: GucSetting<Option<&'static CStr>> =
-    GucSetting::<Option<&'static CStr>>::new(None);
+static DISPOSABLE_PREFIX: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
 pub static CACHE_TTL_MS: GucSetting<i32> = GucSetting::<i32>::new(500);
 
 pub static EVICTION_INTERVAL_MS: GucSetting<i32> = GucSetting::<i32>::new(5_000);
 
-pub static REQUIREPASS: GucSetting<Option<&'static CStr>> =
-    GucSetting::<Option<&'static CStr>>::new(None);
+pub static REQUIREPASS: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
 
-pub static LUA_TIME_LIMIT_MS: GucSetting<i32> = GucSetting::<i32>::new(5_000);
+pub static LUA_TIME_LIMIT_MS: GucSetting<i32> = GucSetting::<i32>::new(300_000);
 
 pub static MAX_CLIENTS: GucSetting<i32> = GucSetting::<i32>::new(1_000);
 
@@ -38,17 +36,14 @@ pub static PUBSUB_QUEUE_SIZE: GucSetting<i32> = GucSetting::<i32>::new(4_096);
 
 pub static TLS_PORT: GucSetting<i32> = GucSetting::<i32>::new(0);
 
-pub static TLS_CERT_FILE: GucSetting<Option<&'static CStr>> =
-    GucSetting::<Option<&'static CStr>>::new(None);
+pub static TLS_CERT_FILE: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
 
-pub static TLS_KEY_FILE: GucSetting<Option<&'static CStr>> =
-    GucSetting::<Option<&'static CStr>>::new(None);
+pub static TLS_KEY_FILE: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
 
-pub static TLS_CA_CERT_FILE: GucSetting<Option<&'static CStr>> =
-    GucSetting::<Option<&'static CStr>>::new(None);
+pub static TLS_CA_CERT_FILE: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
 
-pub static TLS_AUTH_CLIENTS: GucSetting<Option<&'static CStr>> =
-    GucSetting::<Option<&'static CStr>>::new(Some(c"no"));
+pub static TLS_AUTH_CLIENTS: GucSetting<Option<CString>> =
+    GucSetting::<Option<CString>>::new(Some(c"no"));
 
 pub static DATABASES: GucSetting<i32> = GucSetting::<i32>::new(16);
 
@@ -64,18 +59,18 @@ pub fn register_gucs(in_shared_preload: bool) {
     };
 
     GucRegistry::define_string_guc(
-        "pg_redis.bind_address",
-        "Network interface address for the embedded RESP TCP listener.",
-        "Defaults to 0.0.0.0 to accept connections on all interfaces.",
+        c"pg_redis.bind_address",
+        c"Network interface address for the embedded RESP TCP listener.",
+        c"Defaults to 127.0.0.1 for local connections.",
         &BIND_ADDRESS,
         startup_ctx(),
         GucFlags::default(),
     );
 
     GucRegistry::define_int_guc(
-        "pg_redis.port",
-        "TCP port for the embedded plain RESP listener (0 disables plain TCP).",
-        "Defaults to the standard Redis port 6379. Set to 0 with pg_redis.tls_port > 0 for TLS-only mode.",
+        c"pg_redis.port",
+        c"TCP port for the embedded plain RESP listener (0 disables plain TCP).",
+        c"Defaults to the standard Redis port 6379. Set to 0 with pg_redis.tls_port > 0 for TLS-only mode.",
         &PORT,
         0,
         65535,
@@ -84,36 +79,36 @@ pub fn register_gucs(in_shared_preload: bool) {
     );
 
     GucRegistry::define_string_guc(
-        "pg_redis.database",
-        "PostgreSQL database used by the pg_redis_core background worker.",
-        "Defaults to 'postgres'.",
+        c"pg_redis.database",
+        c"PostgreSQL database used by the pg_redis_core background worker.",
+        c"Defaults to 'postgres'.",
         &DATABASE,
         startup_ctx(),
         GucFlags::default(),
     );
 
     GucRegistry::define_bool_guc(
-        "pg_redis.unlogged",
-        "Create pg_redis catalog tables as UNLOGGED to bypass WAL for pure caching workloads.",
-        "Defaults to off (logged, ACID durable).",
+        c"pg_redis.unlogged",
+        c"Create pg_redis catalog tables as UNLOGGED to bypass WAL for pure caching workloads.",
+        c"Defaults to on for temporary Redis data without WAL overhead.",
         &UNLOGGED,
         GucContext::Sighup,
         GucFlags::default(),
     );
 
     GucRegistry::define_bool_guc(
-        "pg_redis.cache_enabled",
-        "Enable the in-process L1 hot-key LRU cache in the background worker.",
-        "Defaults to on.",
+        c"pg_redis.cache_enabled",
+        c"Enable the in-process L1 hot-key LRU cache in the background worker.",
+        c"Defaults to on.",
         &CACHE_ENABLED,
         GucContext::Sighup,
         GucFlags::default(),
     );
 
     GucRegistry::define_int_guc(
-        "pg_redis.cache_capacity",
-        "Maximum number of entries in the in-process L1 hot-key cache.",
-        "Defaults to 10000.",
+        c"pg_redis.cache_capacity",
+        c"Maximum number of entries in the in-process L1 hot-key cache.",
+        c"Defaults to 10000.",
         &CACHE_CAPACITY,
         0,
         10_000_000,
@@ -122,9 +117,9 @@ pub fn register_gucs(in_shared_preload: bool) {
     );
 
     GucRegistry::define_int_guc(
-        "pg_redis.cache_max_bytes",
-        "L1 weighted capacity in bytes. Zero disables L1.",
-        "Defaults to 64 MiB. Includes a minimum entry charge to honor cache_capacity.",
+        c"pg_redis.cache_max_bytes",
+        c"L1 weighted capacity in bytes. Zero disables L1.",
+        c"Defaults to 64 MiB. Includes a minimum entry charge to honor cache_capacity.",
         &CACHE_MAX_BYTES,
         0,
         i32::MAX,
@@ -133,9 +128,9 @@ pub fn register_gucs(in_shared_preload: bool) {
     );
 
     GucRegistry::define_int_guc(
-        "pg_redis.eviction_max_batches",
-        "Maximum separate TTL transactions in one maintenance burst.",
-        "Defaults to four. Set to one to disable catch-up passes.",
+        c"pg_redis.eviction_max_batches",
+        c"Maximum separate TTL transactions in one maintenance burst.",
+        c"Defaults to four. Set to one to disable catch-up passes.",
         &EVICTION_MAX_BATCHES,
         1,
         16,
@@ -145,9 +140,9 @@ pub fn register_gucs(in_shared_preload: bool) {
 
     // These three settings take effect together on restart. Never opt in DB 0.
     GucRegistry::define_int_guc(
-        "pg_redis.disposable_db",
-        "Reserved logical DB for disposable expiring strings. Zero disables trimming.",
-        "Keep all queues and locks outside this namespace.",
+        c"pg_redis.disposable_db",
+        c"Reserved logical DB for disposable expiring strings. Zero disables trimming.",
+        c"Keep all queues and locks outside this namespace.",
         &DISPOSABLE_DB,
         0,
         1023,
@@ -155,17 +150,17 @@ pub fn register_gucs(in_shared_preload: bool) {
         GucFlags::default(),
     );
     GucRegistry::define_string_guc(
-        "pg_redis.disposable_prefix",
-        "Literal prefix of disposable keys. An empty prefix disables trimming.",
-        "The prefix is case sensitive. Wildcards are literal.",
+        c"pg_redis.disposable_prefix",
+        c"Literal prefix of disposable keys. An empty prefix disables trimming.",
+        c"The prefix is case sensitive. Wildcards are literal.",
         &DISPOSABLE_PREFIX,
         startup_ctx(),
         GucFlags::default(),
     );
     GucRegistry::define_int_guc(
-        "pg_redis.disposable_max_keys",
-        "Soft quota for live matching TTL strings. Zero disables trimming.",
-        "Discard strings with the shortest remaining lifetime first.",
+        c"pg_redis.disposable_max_keys",
+        c"Soft quota for live matching TTL strings. Zero disables trimming.",
+        c"Discard strings with the shortest remaining lifetime first.",
         &DISPOSABLE_MAX_KEYS,
         0,
         10_000_000,
@@ -174,9 +169,9 @@ pub fn register_gucs(in_shared_preload: bool) {
     );
 
     GucRegistry::define_int_guc(
-        "pg_redis.cache_ttl_ms",
-        "Maximum time in milliseconds an entry remains valid in the L1 hot-key cache before revalidation.",
-        "Defaults to 500ms.",
+        c"pg_redis.cache_ttl_ms",
+        c"Maximum time in milliseconds an entry remains valid in the L1 hot-key cache before revalidation.",
+        c"Defaults to 500ms.",
         &CACHE_TTL_MS,
         0,
         3_600_000,
@@ -185,9 +180,9 @@ pub fn register_gucs(in_shared_preload: bool) {
     );
 
     GucRegistry::define_int_guc(
-        "pg_redis.eviction_interval_ms",
-        "Interval in milliseconds between automated TTL eviction batches.",
-        "Defaults to 5000ms.",
+        c"pg_redis.eviction_interval_ms",
+        c"Interval in milliseconds between automated TTL eviction batches.",
+        c"Defaults to 5000 ms.",
         &EVICTION_INTERVAL_MS,
         100,
         3_600_000,
@@ -196,18 +191,18 @@ pub fn register_gucs(in_shared_preload: bool) {
     );
 
     GucRegistry::define_string_guc(
-        "pg_redis.requirepass",
-        "Password required from RESP clients via AUTH or HELLO ... AUTH.",
-        "Unset or empty disables authentication.",
+        c"pg_redis.requirepass",
+        c"Password required from RESP clients via AUTH or HELLO ... AUTH.",
+        c"Unset or empty disables authentication.",
         &REQUIREPASS,
         GucContext::Sighup,
         GucFlags::SUPERUSER_ONLY,
     );
 
     GucRegistry::define_int_guc(
-        "pg_redis.lua_time_limit_ms",
-        "Maximum execution time in milliseconds for a single Lua EVAL/EVALSHA script (0 disables).",
-        "Defaults to 5000ms.",
+        c"pg_redis.lua_time_limit_ms",
+        c"Maximum execution time in milliseconds for a single Lua EVAL/EVALSHA script (0 disables).",
+        c"Defaults to 300000 ms.",
         &LUA_TIME_LIMIT_MS,
         0,
         600_000,
@@ -216,9 +211,9 @@ pub fn register_gucs(in_shared_preload: bool) {
     );
 
     GucRegistry::define_int_guc(
-        "pg_redis.max_clients",
-        "Maximum concurrent RESP TCP connections accepted by the background worker.",
-        "Defaults to 1000.",
+        c"pg_redis.max_clients",
+        c"Maximum concurrent RESP TCP connections accepted by the background worker.",
+        c"Defaults to 1000.",
         &MAX_CLIENTS,
         1,
         100_000,
@@ -227,9 +222,9 @@ pub fn register_gucs(in_shared_preload: bool) {
     );
 
     GucRegistry::define_int_guc(
-        "pg_redis.max_frame_bytes",
-        "Maximum buffered RESP request bytes allowed per client connection.",
-        "Defaults to 64 MiB (67108864 bytes).",
+        c"pg_redis.max_frame_bytes",
+        c"Maximum buffered RESP request bytes allowed per client connection.",
+        c"Defaults to 64 MiB (67108864 bytes).",
         &MAX_FRAME_BYTES,
         4_096,
         536_870_912,
@@ -238,9 +233,9 @@ pub fn register_gucs(in_shared_preload: bool) {
     );
 
     GucRegistry::define_int_guc(
-        "pg_redis.pubsub_queue_size",
-        "Maximum queued Pub/Sub messages per subscriber before evicting a slow consumer.",
-        "Defaults to 4096 messages.",
+        c"pg_redis.pubsub_queue_size",
+        c"Maximum queued Pub/Sub messages per subscriber before evicting a slow consumer.",
+        c"Defaults to 4096 messages.",
         &PUBSUB_QUEUE_SIZE,
         16,
         1_000_000,
@@ -249,9 +244,9 @@ pub fn register_gucs(in_shared_preload: bool) {
     );
 
     GucRegistry::define_int_guc(
-        "pg_redis.tls_port",
-        "Optional TLS TCP port for encrypted rediss:// RESP connections (0 disables TLS).",
-        "Disabled by default (0). Set to e.g. 6380 along with tls_cert_file and tls_key_file to enable TLS.",
+        c"pg_redis.tls_port",
+        c"Optional TLS TCP port for encrypted rediss:// RESP connections (0 disables TLS).",
+        c"Disabled by default (0). Set to e.g. 6380 along with tls_cert_file and tls_key_file to enable TLS.",
         &TLS_PORT,
         0,
         65535,
@@ -260,45 +255,45 @@ pub fn register_gucs(in_shared_preload: bool) {
     );
 
     GucRegistry::define_string_guc(
-        "pg_redis.tls_cert_file",
-        "Path to the PEM-encoded server certificate chain for the optional TLS listener.",
-        "Required when pg_redis.tls_port > 0.",
+        c"pg_redis.tls_cert_file",
+        c"Path to the PEM-encoded server certificate chain for the optional TLS listener.",
+        c"Required when pg_redis.tls_port > 0.",
         &TLS_CERT_FILE,
         GucContext::Sighup,
         GucFlags::SUPERUSER_ONLY,
     );
 
     GucRegistry::define_string_guc(
-        "pg_redis.tls_key_file",
-        "Path to the PEM-encoded server private key for the optional TLS listener.",
-        "Required when pg_redis.tls_port > 0.",
+        c"pg_redis.tls_key_file",
+        c"Path to the PEM-encoded server private key for the optional TLS listener.",
+        c"Required when pg_redis.tls_port > 0.",
         &TLS_KEY_FILE,
         GucContext::Sighup,
         GucFlags::SUPERUSER_ONLY,
     );
 
     GucRegistry::define_string_guc(
-        "pg_redis.tls_ca_cert_file",
-        "Optional path to PEM-encoded CA certificates for mTLS client certificate verification.",
-        "Required when pg_redis.tls_auth_clients is 'yes' or 'optional'.",
+        c"pg_redis.tls_ca_cert_file",
+        c"Optional path to PEM-encoded CA certificates for mTLS client certificate verification.",
+        c"Required when pg_redis.tls_auth_clients is 'yes' or 'optional'.",
         &TLS_CA_CERT_FILE,
         GucContext::Sighup,
         GucFlags::SUPERUSER_ONLY,
     );
 
     GucRegistry::define_string_guc(
-        "pg_redis.tls_auth_clients",
-        "Client certificate verification mode for the optional TLS listener ('no', 'optional', or 'yes').",
-        "Defaults to 'no' (server TLS without client certificate requirement).",
+        c"pg_redis.tls_auth_clients",
+        c"Client certificate verification mode for the optional TLS listener ('no', 'optional', or 'yes').",
+        c"Defaults to 'no' (server TLS without client certificate requirement).",
         &TLS_AUTH_CLIENTS,
         GucContext::Sighup,
         GucFlags::SUPERUSER_ONLY,
     );
 
     GucRegistry::define_int_guc(
-        "pg_redis.databases",
-        "Number of logical Redis databases available via SELECT (0 .. databases-1).",
-        "Defaults to 16 (matching standard Redis).",
+        c"pg_redis.databases",
+        c"Number of logical Redis databases available via SELECT (0 .. databases-1).",
+        c"Defaults to 16 (matching standard Redis).",
         &DATABASES,
         1,
         1024,
@@ -310,9 +305,10 @@ pub fn register_gucs(in_shared_preload: bool) {
 pub fn bind_address() -> String {
     BIND_ADDRESS
         .get()
+        .as_deref()
         .and_then(|c| c.to_str().ok())
         .map(|s| s.to_string())
-        .unwrap_or_else(|| "0.0.0.0".to_string())
+        .unwrap_or_else(|| "127.0.0.1".to_string())
 }
 
 pub fn port() -> u16 {
@@ -322,6 +318,7 @@ pub fn port() -> u16 {
 pub fn database() -> String {
     DATABASE
         .get()
+        .as_deref()
         .and_then(|c| c.to_str().ok())
         .map(|s| s.to_string())
         .unwrap_or_else(|| "postgres".to_string())
@@ -347,7 +344,7 @@ pub fn disposable() -> Option<crate::maintenance::Disposable> {
     crate::maintenance::Disposable::new(
         DISPOSABLE_DB.get(),
         databases(),
-        DISPOSABLE_PREFIX.get()?.to_str().ok()?,
+        DISPOSABLE_PREFIX.get().as_deref()?.to_str().ok()?,
         DISPOSABLE_MAX_KEYS.get(),
     )
 }
@@ -367,6 +364,7 @@ pub fn eviction_interval_ms() -> u64 {
 pub fn requirepass() -> Option<String> {
     REQUIREPASS
         .get()
+        .as_deref()
         .and_then(|c| c.to_str().ok())
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string())
@@ -407,6 +405,7 @@ pub fn tls_port() -> u16 {
 pub fn tls_cert_file() -> Option<String> {
     TLS_CERT_FILE
         .get()
+        .as_deref()
         .and_then(|c| c.to_str().ok())
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string())
@@ -415,6 +414,7 @@ pub fn tls_cert_file() -> Option<String> {
 pub fn tls_key_file() -> Option<String> {
     TLS_KEY_FILE
         .get()
+        .as_deref()
         .and_then(|c| c.to_str().ok())
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string())
@@ -423,6 +423,7 @@ pub fn tls_key_file() -> Option<String> {
 pub fn tls_ca_cert_file() -> Option<String> {
     TLS_CA_CERT_FILE
         .get()
+        .as_deref()
         .and_then(|c| c.to_str().ok())
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string())
@@ -431,6 +432,7 @@ pub fn tls_ca_cert_file() -> Option<String> {
 pub fn tls_auth_clients() -> String {
     TLS_AUTH_CLIENTS
         .get()
+        .as_deref()
         .and_then(|c| c.to_str().ok())
         .filter(|s| !s.is_empty())
         .map(|s| s.to_ascii_lowercase())

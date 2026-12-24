@@ -1,3 +1,4 @@
+use pgrx::datum::DatumWithOid;
 use pgrx::prelude::*;
 use pgrx::spi::{OwnedPreparedStatement, SpiClient, SpiResult};
 
@@ -39,7 +40,7 @@ pub const SQL_HASH_UPSERT: &str = "\
     RETURNING (xmax = 0)";
 
 pub const SQL_ZSET_SCORE: &str = "\
-    SELECT score FROM pg_redis_zsets WHERE db = $1 AND key = $2 AND member = $3";
+    SELECT score FROM pg_redis_zsets WHERE db = $1 AND key = $2 AND md5(member) = md5($3) AND member = $3";
 
 /// Exact ctid-batched TTL eviction query from RFC §5.6 (evicts expired rows across all DBs).
 pub const SQL_EVICT_EXPIRED: &str = "\
@@ -90,32 +91,24 @@ impl PreparedPlans {
         let int8 = PgBuiltInOids::INT8OID.oid();
 
         Ok(Self {
-            string_get: client.prepare(SQL_STRING_GET, Some(vec![int2, text]))?.keep(),
+            string_get: client.prepare(SQL_STRING_GET, &[int2, text])?.keep(),
             string_set_no_ttl: client
-                .prepare(SQL_STRING_SET_NO_TTL, Some(vec![int2, text, bytea]))?
+                .prepare(SQL_STRING_SET_NO_TTL, &[int2, text, bytea])?
                 .keep(),
             string_set_with_ms: client
-                .prepare(SQL_STRING_SET_WITH_MS, Some(vec![int2, text, bytea, int8]))?
+                .prepare(SQL_STRING_SET_WITH_MS, &[int2, text, bytea, int8])?
                 .keep(),
             string_set_keep_ttl: client
-                .prepare(SQL_STRING_SET_KEEP_TTL, Some(vec![int2, text, bytea]))?
+                .prepare(SQL_STRING_SET_KEEP_TTL, &[int2, text, bytea])?
                 .keep(),
-            hash_get: client
-                .prepare(SQL_HASH_GET, Some(vec![int2, text, text]))?
-                .keep(),
-            hash_getall: client
-                .prepare(SQL_HASH_GETALL, Some(vec![int2, text]))?
-                .keep(),
+            hash_get: client.prepare(SQL_HASH_GET, &[int2, text, text])?.keep(),
+            hash_getall: client.prepare(SQL_HASH_GETALL, &[int2, text])?.keep(),
             hash_upsert: client
-                .prepare(SQL_HASH_UPSERT, Some(vec![int2, text, text, text]))?
+                .prepare(SQL_HASH_UPSERT, &[int2, text, text, text])?
                 .keep(),
-            zset_score: client
-                .prepare(SQL_ZSET_SCORE, Some(vec![int2, text, text]))?
-                .keep(),
-            evict_expired: client.prepare(SQL_EVICT_EXPIRED, None)?.keep(),
-            evict_expired_non_strings: client
-                .prepare(SQL_EVICT_EXPIRED_NON_STRINGS, None)?
-                .keep(),
+            zset_score: client.prepare(SQL_ZSET_SCORE, &[int2, text, text])?.keep(),
+            evict_expired: client.prepare(SQL_EVICT_EXPIRED, &[])?.keep(),
+            evict_expired_non_strings: client.prepare(SQL_EVICT_EXPIRED_NON_STRINGS, &[])?.keep(),
         })
     }
 }
@@ -139,7 +132,7 @@ pub fn tables_exist(client: &SpiClient) -> SpiResult<bool> {
                         'pg_redis_key_expiry' \
                     )) = 7",
             None,
-            None,
+            &[],
         )?
         .first()
         .get_one::<bool>()?
@@ -288,10 +281,19 @@ pub fn ensure_schema(client: &mut SpiClient, unlogged: bool) -> SpiResult<()> {
         CREATE INDEX IF NOT EXISTS idx_redis_zsets_score ON pg_redis_zsets(db, key, score);
         CREATE INDEX IF NOT EXISTS idx_redis_sets_key ON pg_redis_sets(db, key);
         CREATE INDEX IF NOT EXISTS idx_redis_streams_key_id ON pg_redis_streams(db, key, ms, seq);
+
+        -- Member values can be larger than PostgreSQL's btree entry limit.
+        -- Keep member lookups in the table and use a compact hash for uniqueness.
+        ALTER TABLE pg_redis_zsets DROP CONSTRAINT IF EXISTS pg_redis_zsets_pkey;
+        ALTER TABLE pg_redis_sets DROP CONSTRAINT IF EXISTS pg_redis_sets_pkey;
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_redis_zsets_member_hash
+            ON pg_redis_zsets(db, key, md5(member));
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_redis_sets_member_hash
+            ON pg_redis_sets(db, key, md5(member));
         "#
     );
 
-    client.update(&ddl, None, None)?;
+    client.update(&ddl, None, &[])?;
     Ok(())
 }
 
@@ -309,7 +311,7 @@ pub fn set_tables_unlogged(client: &mut SpiClient, unlogged: bool) -> SpiResult<
         "pg_redis_streams",
     ] {
         let sql = format!("ALTER TABLE {tbl} SET {mode}");
-        client.update(&sql, None, None)?;
+        client.update(&sql, None, &[])?;
     }
     Ok(())
 }
@@ -339,14 +341,11 @@ pub fn trim_disposable(
              AND s.expires_at > now()
            RETURNING s.key"#,
         None,
-        Some(vec![
-            (PgBuiltInOids::INT2OID.oid(), scope.db.into_datum()),
-            (
-                PgBuiltInOids::TEXTOID.oid(),
-                scope.prefix.clone().into_datum(),
-            ),
-            (PgBuiltInOids::INT8OID.oid(), scope.max_keys.into_datum()),
-        ]),
+        &[
+            DatumWithOid::from(scope.db),
+            DatumWithOid::from(scope.prefix.clone()),
+            DatumWithOid::from(scope.max_keys),
+        ],
     )?;
     let mut keys = Vec::with_capacity(removed.len());
     for row in removed {
@@ -362,14 +361,14 @@ pub fn evict_expired_batch(
     plans: Option<&PreparedPlans>,
 ) -> SpiResult<crate::maintenance::Batch> {
     let string_evicted = match plans {
-        Some(p) => client.update(&p.evict_expired, None, None)?,
-        None => client.update(SQL_EVICT_EXPIRED, None, None)?,
+        Some(p) => client.update(&p.evict_expired, None, &[])?,
+        None => client.update(SQL_EVICT_EXPIRED, None, &[])?,
     }
     .len();
 
     let non_string_evicted = match plans {
-        Some(p) => client.update(&p.evict_expired_non_strings, None, None)?,
-        None => client.update(SQL_EVICT_EXPIRED_NON_STRINGS, None, None)?,
+        Some(p) => client.update(&p.evict_expired_non_strings, None, &[])?,
+        None => client.update(SQL_EVICT_EXPIRED_NON_STRINGS, None, &[])?,
     }
     .first()
     .get_one::<i64>()?
@@ -393,7 +392,7 @@ pub fn expiry_lag(client: &SpiClient) -> SpiResult<(i64, i64)> {
                 COALESCE((SELECT 1 + FLOOR(EXTRACT(EPOCH FROM (now() - expires_at)) * 1000)::bigint \
                     FROM pg_redis_key_expiry WHERE expires_at <= now() ORDER BY expires_at LIMIT 1), 0)",
             None,
-            None,
+            &[],
         )?
         .first();
     let strings: Option<i64> = row.get(1)?;
@@ -439,9 +438,8 @@ where
 
     if res.is_err() {
         unsafe {
-            if pg_sys::IsTransactionState() {
-                pg_sys::AbortCurrentTransaction();
-            }
+            // Also leaves the subtransaction of a Lua script.
+            pg_sys::AbortOutOfAnyTransaction();
         }
     }
 

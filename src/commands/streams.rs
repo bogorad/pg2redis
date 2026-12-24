@@ -1,5 +1,5 @@
 use bytes::Bytes;
-use pgrx::prelude::*;
+use pgrx::datum::DatumWithOid;
 use pgrx::spi::{SpiClient, SpiResult};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -78,10 +78,7 @@ fn get_last_stream_id(client: &SpiClient, db: i16, key: &str) -> SpiResult<Optio
     let table = client.select(
         "SELECT ms, seq FROM pg_redis_streams WHERE db = $1 AND key = $2 ORDER BY ms DESC, seq DESC LIMIT 1",
         None,
-        Some(vec![
-            (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-            (PgBuiltInOids::TEXTOID.oid(), key.into_datum()),
-        ]),
+        &[DatumWithOid::from(db), DatumWithOid::from(key)],
     )?;
     if table.is_empty() {
         return Ok(None);
@@ -94,7 +91,9 @@ fn get_last_stream_id(client: &SpiClient, db: i16, key: &str) -> SpiResult<Optio
 
 fn encode_entry_fields(pairs: &[Bytes]) -> String {
     let vec_pairs: Vec<[String; 2]> = pairs
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|chunk| [as_str(&chunk[0]), as_str(&chunk[1])])
         .collect();
     serde_json::to_string(&vec_pairs).unwrap_or_else(|_| "[]".to_string())
@@ -129,11 +128,11 @@ fn apply_trim(
                 DELETE FROM pg_redis_streams s USING to_delete d \
                 WHERE s.db = d.db AND s.key = d.key AND s.ms = d.ms AND s.seq = d.seq",
                 None,
-                Some(vec![
-                    (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-                    (PgBuiltInOids::TEXTOID.oid(), key.into_datum()),
-                    (PgBuiltInOids::INT8OID.oid(), keep.into_datum()),
-                ]),
+                &[
+                    DatumWithOid::from(db),
+                    DatumWithOid::from(key),
+                    DatumWithOid::from(keep),
+                ],
             )?;
             Ok(res.len() as i64)
         }
@@ -142,12 +141,12 @@ fn apply_trim(
                 "DELETE FROM pg_redis_streams \
                  WHERE db = $1 AND key = $2 AND (ms < $3 OR (ms = $3 AND seq < $4))",
                 None,
-                Some(vec![
-                    (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-                    (PgBuiltInOids::TEXTOID.oid(), key.into_datum()),
-                    (PgBuiltInOids::INT8OID.oid(), min_ms.into_datum()),
-                    (PgBuiltInOids::INT8OID.oid(), min_seq.into_datum()),
-                ]),
+                &[
+                    DatumWithOid::from(db),
+                    DatumWithOid::from(key),
+                    DatumWithOid::from(min_ms),
+                    DatumWithOid::from(min_seq),
+                ],
             )?;
             Ok(res.len() as i64)
         }
@@ -204,7 +203,9 @@ pub fn cmd_xadd(
                 }
                 let id_str = as_str(&args[i]);
                 let Some((min_ms, min_seq)) = parse_stream_id_exact(&id_str) else {
-                    return Ok(RespValue::err("ERR Invalid stream ID specified as stream command argument"));
+                    return Ok(RespValue::err(
+                        "ERR Invalid stream ID specified as stream command argument",
+                    ));
                 };
                 trim = Some(StreamTrimStrategy::MinId(min_ms, min_seq));
                 i += 1;
@@ -224,7 +225,7 @@ pub fn cmd_xadd(
     i += 1;
 
     let field_args = &args[i..];
-    if field_args.is_empty() || field_args.len() % 2 != 0 {
+    if field_args.is_empty() || !field_args.len().is_multiple_of(2) {
         return Ok(RespValue::wrong_arity("xadd"));
     }
 
@@ -242,10 +243,14 @@ pub fn cmd_xadd(
         }
     } else if let Some(ms_part) = id_spec.strip_suffix("-*") {
         let Ok(ms_val) = ms_part.parse::<i64>() else {
-            return Ok(RespValue::err("ERR Invalid stream ID specified as stream command argument"));
+            return Ok(RespValue::err(
+                "ERR Invalid stream ID specified as stream command argument",
+            ));
         };
         if ms_val < 0 {
-            return Ok(RespValue::err("ERR Invalid stream ID specified as stream command argument"));
+            return Ok(RespValue::err(
+                "ERR Invalid stream ID specified as stream command argument",
+            ));
         }
         match last_id {
             Some((last_ms, _last_seq)) if ms_val < last_ms => {
@@ -258,10 +263,14 @@ pub fn cmd_xadd(
         }
     } else {
         let Some((ms_val, seq_val)) = parse_stream_id_exact(&id_spec) else {
-            return Ok(RespValue::err("ERR Invalid stream ID specified as stream command argument"));
+            return Ok(RespValue::err(
+                "ERR Invalid stream ID specified as stream command argument",
+            ));
         };
         if ms_val == 0 && seq_val == 0 {
-            return Ok(RespValue::err("ERR The ID specified in XADD must be greater than 0-0"));
+            return Ok(RespValue::err(
+                "ERR The ID specified in XADD must be greater than 0-0",
+            ));
         }
         if let Some((last_ms, last_seq)) = last_id {
             if ms_val < last_ms || (ms_val == last_ms && seq_val <= last_seq) {
@@ -277,13 +286,13 @@ pub fn cmd_xadd(
     client.update(
         "INSERT INTO pg_redis_streams (db, key, ms, seq, fields) VALUES ($1, $2, $3, $4, $5)",
         None,
-        Some(vec![
-            (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-            (PgBuiltInOids::TEXTOID.oid(), key.clone().into_datum()),
-            (PgBuiltInOids::INT8OID.oid(), ms.into_datum()),
-            (PgBuiltInOids::INT8OID.oid(), seq.into_datum()),
-            (PgBuiltInOids::TEXTOID.oid(), fields_json.into_datum()),
-        ]),
+        &[
+            DatumWithOid::from(db),
+            DatumWithOid::from(key.clone()),
+            DatumWithOid::from(ms),
+            DatumWithOid::from(seq),
+            DatumWithOid::from(fields_json),
+        ],
     )?;
 
     if let Some(strategy) = trim {
@@ -319,7 +328,9 @@ pub fn cmd_xtrim(client: &mut SpiClient, db: i16, args: &[Bytes]) -> SpiResult<R
         "MINID" => {
             let id_s = as_str(&args[i]);
             let Some((ms, seq)) = parse_stream_id_exact(&id_s) else {
-                return Ok(RespValue::err("ERR Invalid stream ID specified as stream command argument"));
+                return Ok(RespValue::err(
+                    "ERR Invalid stream ID specified as stream command argument",
+                ));
             };
             StreamTrimStrategy::MinId(ms, seq)
         }
@@ -349,10 +360,7 @@ pub fn cmd_xlen(client: &SpiClient, db: i16, args: &[Bytes]) -> SpiResult<RespVa
         .select(
             "SELECT COUNT(*)::BIGINT FROM pg_redis_streams WHERE db = $1 AND key = $2",
             None,
-            Some(vec![
-                (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-                (PgBuiltInOids::TEXTOID.oid(), key.into_datum()),
-            ]),
+            &[DatumWithOid::from(db), DatumWithOid::from(key)],
         )?
         .first()
         .get_one::<i64>()?
@@ -373,17 +381,19 @@ pub fn cmd_xdel(client: &mut SpiClient, db: i16, args: &[Bytes]) -> SpiResult<Re
     for raw_id in &args[2..] {
         let id_s = as_str(raw_id);
         let Some((ms, seq)) = parse_stream_id_exact(&id_s) else {
-            return Ok(RespValue::err("ERR Invalid stream ID specified as stream command argument"));
+            return Ok(RespValue::err(
+                "ERR Invalid stream ID specified as stream command argument",
+            ));
         };
         let res = client.update(
             "DELETE FROM pg_redis_streams WHERE db = $1 AND key = $2 AND ms = $3 AND seq = $4",
             None,
-            Some(vec![
-                (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-                (PgBuiltInOids::TEXTOID.oid(), key.clone().into_datum()),
-                (PgBuiltInOids::INT8OID.oid(), ms.into_datum()),
-                (PgBuiltInOids::INT8OID.oid(), seq.into_datum()),
-            ]),
+            &[
+                DatumWithOid::from(db),
+                DatumWithOid::from(key.clone()),
+                DatumWithOid::from(ms),
+                DatumWithOid::from(seq),
+            ],
         )?;
         deleted += res.len() as i64;
     }
@@ -409,10 +419,14 @@ pub fn cmd_xrange(client: &SpiClient, db: i16, args: &[Bytes], rev: bool) -> Spi
     };
 
     let Some((start_ms, start_seq, start_inc)) = parse_range_bound(&start_s, false) else {
-        return Ok(RespValue::err("ERR Invalid stream ID specified as stream command argument"));
+        return Ok(RespValue::err(
+            "ERR Invalid stream ID specified as stream command argument",
+        ));
     };
     let Some((end_ms, end_seq, end_inc)) = parse_range_bound(&end_s, true) else {
-        return Ok(RespValue::err("ERR Invalid stream ID specified as stream command argument"));
+        return Ok(RespValue::err(
+            "ERR Invalid stream ID specified as stream command argument",
+        ));
     };
 
     let mut count_opt: Option<i64> = None;
@@ -452,14 +466,14 @@ pub fn cmd_xrange(client: &SpiClient, db: i16, args: &[Bytes], rev: bool) -> Spi
     let table = client.select(
         &sql,
         None,
-        Some(vec![
-            (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-            (PgBuiltInOids::TEXTOID.oid(), key.into_datum()),
-            (PgBuiltInOids::INT8OID.oid(), start_ms.into_datum()),
-            (PgBuiltInOids::INT8OID.oid(), start_seq.into_datum()),
-            (PgBuiltInOids::INT8OID.oid(), end_ms.into_datum()),
-            (PgBuiltInOids::INT8OID.oid(), end_seq.into_datum()),
-        ]),
+        &[
+            DatumWithOid::from(db),
+            DatumWithOid::from(key),
+            DatumWithOid::from(start_ms),
+            DatumWithOid::from(start_seq),
+            DatumWithOid::from(end_ms),
+            DatumWithOid::from(end_seq),
+        ],
     )?;
 
     let mut entries = Vec::with_capacity(table.len());
@@ -497,7 +511,9 @@ pub fn parse_xread_args(args: &[Bytes]) -> Result<XReadRequest, RespValue> {
                     return Err(RespValue::not_integer_err());
                 };
                 if c < 0 {
-                    return Err(RespValue::err("ERR value is out of range, must be positive"));
+                    return Err(RespValue::err(
+                        "ERR value is out of range, must be positive",
+                    ));
                 }
                 count = Some(c);
                 i += 2;
@@ -524,7 +540,7 @@ pub fn parse_xread_args(args: &[Bytes]) -> Result<XReadRequest, RespValue> {
     }
 
     let rem = &args[i..];
-    if rem.is_empty() || rem.len() % 2 != 0 {
+    if rem.is_empty() || !rem.len().is_multiple_of(2) {
         return Err(RespValue::err(
             "ERR Unbalanced 'xread' list of streams: for each stream key an ID or '$' must be specified.",
         ));
@@ -589,7 +605,7 @@ pub fn execute_xread_resolved(
          ORDER BY ms ASC, seq ASC {limit_clause}"
     );
 
-    let mut stream_results: Vec<RespValue> = Vec::new();
+    let mut stream_results: Vec<(RespValue, RespValue)> = Vec::new();
 
     for (key, after_ms, after_seq) in resolved {
         if keys::is_non_string_expired(client, db, key)? {
@@ -598,12 +614,12 @@ pub fn execute_xread_resolved(
         let table = client.select(
             &sql,
             None,
-            Some(vec![
-                (PgBuiltInOids::INT2OID.oid(), db.into_datum()),
-                (PgBuiltInOids::TEXTOID.oid(), key.clone().into_datum()),
-                (PgBuiltInOids::INT8OID.oid(), (*after_ms).into_datum()),
-                (PgBuiltInOids::INT8OID.oid(), (*after_seq).into_datum()),
-            ]),
+            &[
+                DatumWithOid::from(db),
+                DatumWithOid::from(key.clone()),
+                DatumWithOid::from(*after_ms),
+                DatumWithOid::from(*after_seq),
+            ],
         )?;
 
         if table.is_empty() {
@@ -621,24 +637,17 @@ pub fn execute_xread_resolved(
             ]));
         }
 
-        stream_results.push(RespValue::Array(vec![
-            RespValue::bulk(key.clone()),
-            RespValue::Array(entries),
-        ]));
+        stream_results.push((RespValue::bulk(key.clone()), RespValue::Array(entries)));
     }
 
     if stream_results.is_empty() {
         Ok(None)
     } else {
-        Ok(Some(RespValue::Array(stream_results)))
+        Ok(Some(RespValue::KeyedArray(stream_results)))
     }
 }
 
-pub fn cmd_xread_nonblocking(
-    client: &SpiClient,
-    db: i16,
-    args: &[Bytes],
-) -> SpiResult<RespValue> {
+pub fn cmd_xread_nonblocking(client: &SpiClient, db: i16, args: &[Bytes]) -> SpiResult<RespValue> {
     let req = match parse_xread_args(args) {
         Ok(r) => r,
         Err(e) => return Ok(e),

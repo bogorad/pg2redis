@@ -19,8 +19,24 @@ pgrx::pg_module_magic!();
 // Provision catalog tables and indexes during `CREATE EXTENSION pg_redis_core` (RFC §3 & §5.2).
 extension_sql!(
     r#"
+-- The worker can make these tables before CREATE EXTENSION. Then the extension takes them over.
+DO $$
+DECLARE
+    item text;
+BEGIN
+    FOREACH item IN ARRAY ARRAY[
+        'TABLE pg_redis_strings', 'TABLE pg_redis_hashes', 'TABLE pg_redis_lists',
+        'TABLE pg_redis_zsets', 'TABLE pg_redis_sets', 'TABLE pg_redis_streams',
+        'TABLE pg_redis_key_expiry', 'SEQUENCE pg_redis_lists_seq_seq'
+    ] LOOP
+        IF to_regclass(split_part(item, ' ', 2)) IS NOT NULL THEN
+            EXECUTE 'ALTER EXTENSION pg_redis_core ADD ' || item;
+        END IF;
+    END LOOP;
+END $$;
+
 -- 1. Strings (SET, GET, INCR, DEL)
-CREATE TABLE IF NOT EXISTS pg_redis_strings (
+CREATE UNLOGGED TABLE IF NOT EXISTS pg_redis_strings (
     db SMALLINT NOT NULL DEFAULT 0,
     key TEXT,
     value BYTEA,
@@ -33,7 +49,7 @@ ON pg_redis_strings(expires_at)
 WHERE expires_at IS NOT NULL;
 
 -- 2. Hashes (HSET, HGET, HGETALL, HDEL)
-CREATE TABLE IF NOT EXISTS pg_redis_hashes (
+CREATE UNLOGGED TABLE IF NOT EXISTS pg_redis_hashes (
     db SMALLINT NOT NULL DEFAULT 0,
     key TEXT,
     field TEXT,
@@ -45,7 +61,7 @@ CREATE INDEX IF NOT EXISTS idx_redis_hashes_key
 ON pg_redis_hashes(db, key);
 
 -- 3. Lists (LPUSH, RPUSH, LPOP, RPOP, LRANGE)
-CREATE TABLE IF NOT EXISTS pg_redis_lists (
+CREATE UNLOGGED TABLE IF NOT EXISTS pg_redis_lists (
     db SMALLINT NOT NULL DEFAULT 0,
     key TEXT,
     seq BIGSERIAL,
@@ -57,7 +73,7 @@ CREATE INDEX IF NOT EXISTS idx_redis_lists_key_seq
 ON pg_redis_lists(db, key, seq);
 
 -- 4. Sorted Sets (ZADD, ZRANGE, ZREM, ZSCORE, ZPOPMIN)
-CREATE TABLE IF NOT EXISTS pg_redis_zsets (
+CREATE UNLOGGED TABLE IF NOT EXISTS pg_redis_zsets (
     db SMALLINT NOT NULL DEFAULT 0,
     key TEXT,
     member TEXT,
@@ -67,9 +83,12 @@ CREATE TABLE IF NOT EXISTS pg_redis_zsets (
 
 CREATE INDEX IF NOT EXISTS idx_redis_zsets_score
 ON pg_redis_zsets(db, key, score);
+ALTER TABLE pg_redis_zsets DROP CONSTRAINT IF EXISTS pg_redis_zsets_pkey;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_redis_zsets_member_hash
+ON pg_redis_zsets(db, key, md5(member));
 
 -- 5. Sets (SADD, SREM, SMEMBERS, SISMEMBER, SCARD)
-CREATE TABLE IF NOT EXISTS pg_redis_sets (
+CREATE UNLOGGED TABLE IF NOT EXISTS pg_redis_sets (
     db SMALLINT NOT NULL DEFAULT 0,
     key TEXT,
     member TEXT,
@@ -78,9 +97,12 @@ CREATE TABLE IF NOT EXISTS pg_redis_sets (
 
 CREATE INDEX IF NOT EXISTS idx_redis_sets_key
 ON pg_redis_sets(db, key);
+ALTER TABLE pg_redis_sets DROP CONSTRAINT IF EXISTS pg_redis_sets_pkey;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_redis_sets_member_hash
+ON pg_redis_sets(db, key, md5(member));
 
 -- 6. Streams (XADD, XTRIM, XREAD, XRANGE, XREVRANGE, XLEN, XDEL)
-CREATE TABLE IF NOT EXISTS pg_redis_streams (
+CREATE UNLOGGED TABLE IF NOT EXISTS pg_redis_streams (
     db SMALLINT NOT NULL DEFAULT 0,
     key TEXT,
     ms BIGINT,
@@ -93,7 +115,7 @@ CREATE INDEX IF NOT EXISTS idx_redis_streams_key_id
 ON pg_redis_streams(db, key, ms, seq);
 
 -- 7. Key Expiry for non-string structures (Hashes, Lists, ZSets, Sets, Streams)
-CREATE TABLE IF NOT EXISTS pg_redis_key_expiry (
+CREATE UNLOGGED TABLE IF NOT EXISTS pg_redis_key_expiry (
     db SMALLINT NOT NULL DEFAULT 0,
     key TEXT,
     expires_at TIMESTAMPTZ NOT NULL,
@@ -102,17 +124,18 @@ CREATE TABLE IF NOT EXISTS pg_redis_key_expiry (
 
 CREATE INDEX IF NOT EXISTS idx_redis_key_expiry_at
 ON pg_redis_key_expiry(expires_at);
+
 "#,
     name = "pg_redis_schema",
     bootstrap
 );
 
 #[pg_guard]
-pub extern "C" fn _PG_init() {
+pub extern "C-unwind" fn _PG_init() {
     let in_preload = unsafe { pg_sys::process_shared_preload_libraries_in_progress };
     config::register_gucs(in_preload);
 
-    if in_preload {
+    if in_preload && !unsafe { pg_sys::IsBinaryUpgrade } {
         worker::register_background_worker();
     }
 }
@@ -150,9 +173,9 @@ pub fn redis_dispatcher(
 
     let mut conn = commands::ConnectionState::new(0);
     let mut mutated = Vec::new();
-    let result = Spi::connect(|mut client| {
+    let result = Spi::connect_mut(|client| {
         commands::dispatch_with_spi(
-            &mut client,
+            client,
             None,
             None,
             lua_engine.as_ref(),
@@ -173,7 +196,7 @@ pub fn redis_dispatcher(
 /// Expire one batch per key class and return the total number of keys removed.
 #[pg_extern]
 pub fn pg_redis_evict_expired() -> i64 {
-    Spi::connect(|mut client| storage::evict_expired_batch(&mut client, None))
+    Spi::connect_mut(|client| storage::evict_expired_batch(client, None))
         .map(|batch| batch.strings + batch.collections)
         .unwrap_or(0) as i64
 }
@@ -181,13 +204,13 @@ pub fn pg_redis_evict_expired() -> i64 {
 /// Toggle all `pg_redis_*` catalog tables between `UNLOGGED` and `LOGGED` mode (RFC §5.1).
 #[pg_extern]
 pub fn pg_redis_set_unlogged(unlogged: bool) -> bool {
-    Spi::connect(|mut client| storage::set_tables_unlogged(&mut client, unlogged)).is_ok()
+    Spi::connect_mut(|client| storage::set_tables_unlogged(client, unlogged)).is_ok()
 }
 
 /// Ensure all `pg_redis_*` catalog tables and indexes exist.
 #[pg_extern]
 pub fn pg_redis_ensure_schema(unlogged: bool) -> bool {
-    Spi::connect(|mut client| storage::ensure_schema(&mut client, unlogged)).is_ok()
+    Spi::connect_mut(|client| storage::ensure_schema(client, unlogged)).is_ok()
 }
 
 #[cfg(any(test, feature = "pg_test"))]
@@ -199,6 +222,41 @@ mod tests {
     fn test_ping() {
         let res = crate::redis_dispatcher("PING".to_string(), None, None, None);
         assert_eq!(res, "+PONG\r\n");
+    }
+
+    #[pg_test]
+    fn test_defaults() {
+        assert_eq!(crate::config::bind_address(), "127.0.0.1");
+        assert_eq!(crate::config::lua_time_limit_ms(), 300_000);
+    }
+
+    #[pg_test]
+    fn test_lua_timeout_rolls_back_writes() {
+        let previous = crate::config::LUA_TIME_LIMIT_MS.get();
+        unsafe {
+            *crate::config::LUA_TIME_LIMIT_MS.as_ptr() = 20;
+        }
+
+        let script = "redis.call('SET', KEYS[1], 'partial'); while true do end";
+        let result = crate::redis_dispatcher(
+            "EVAL".to_string(),
+            Some(script.to_string()),
+            Some("1".to_string()),
+            Some("lua:timeout".to_string()),
+        );
+        let value = crate::redis_dispatcher(
+            "GET".to_string(),
+            Some("lua:timeout".to_string()),
+            None,
+            None,
+        );
+
+        unsafe {
+            *crate::config::LUA_TIME_LIMIT_MS.as_ptr() = previous;
+        }
+
+        assert!(result.contains("Lua script exceeded time limit"));
+        assert_eq!(value, "$-1\r\n");
     }
 
     #[pg_test]
@@ -596,7 +654,10 @@ mod tests {
             ":1\r\n"
         );
         let ttl = crate::redis_dispatcher("TTL".to_string(), Some("h:ttl".to_string()), None, None);
-        assert!(ttl.starts_with(':') && ttl != ":-1\r\n" && ttl != ":-2\r\n", "ttl={ttl}");
+        assert!(
+            ttl.starts_with(':') && ttl != ":-1\r\n" && ttl != ":-2\r\n",
+            "ttl={ttl}"
+        );
 
         // EXPIRE NX should fail when TTL already exists
         assert_eq!(
@@ -651,7 +712,10 @@ mod tests {
             Some("0".to_string()),
             None,
         );
-        assert!(zscan.contains("$5\r\nalice\r\n$2\r\n42\r\n"), "zscan={zscan}");
+        assert!(
+            zscan.contains("$5\r\nalice\r\n$2\r\n42\r\n"),
+            "zscan={zscan}"
+        );
 
         // Set + SSCAN + immediate expiry with EXPIRE 0
         assert_eq!(
@@ -749,9 +813,9 @@ mod tests {
                    parts: &[&str]|
          -> String {
             let args: Vec<Bytes> = parts.iter().map(|s| Bytes::from(s.to_string())).collect();
-            Spi::connect(|mut client| {
+            Spi::connect_mut(|client| {
                 crate::commands::dispatch_with_spi(
-                    &mut client,
+                    client,
                     None,
                     Some(&cache),
                     None,
@@ -827,7 +891,10 @@ mod tests {
         );
 
         // SWAPDB 0 1 swaps values cleanly
-        assert_eq!(run(&mut conn, &mut mutated, &["SWAPDB", "0", "1"]), "+OK\r\n");
+        assert_eq!(
+            run(&mut conn, &mut mutated, &["SWAPDB", "0", "1"]),
+            "+OK\r\n"
+        );
         assert_eq!(run(&mut conn, &mut mutated, &["SELECT", "0"]), "+OK\r\n");
         assert_eq!(
             run(&mut conn, &mut mutated, &["GET", "multi:k"]),

@@ -2,10 +2,6 @@
 /target/
 /dist/
 **/*.rs.bk
-Cargo.lock
-
-# MkDocs build output
-/site/
 
 # Python
 __pycache__/
@@ -22,3 +18,8 @@ __pycache__/
 .idea/
 .vscode/
 *.swp
+
+.direnv/
+result
+result-*
+.pgrx/

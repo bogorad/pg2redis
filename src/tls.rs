@@ -49,10 +49,12 @@ fn load_private_key(path: &str) -> Result<PrivateKeyDer<'static>, String> {
 
 /// Build a `tokio_rustls::TlsAcceptor` from the current `pg_redis.tls_*` GUC settings.
 pub fn build_tls_acceptor_from_config() -> Result<TlsAcceptor, String> {
-    let cert_path = config::tls_cert_file()
-        .ok_or_else(|| "pg_redis.tls_port is enabled but pg_redis.tls_cert_file is not set".to_string())?;
-    let key_path = config::tls_key_file()
-        .ok_or_else(|| "pg_redis.tls_port is enabled but pg_redis.tls_key_file is not set".to_string())?;
+    let cert_path = config::tls_cert_file().ok_or_else(|| {
+        "pg_redis.tls_port is enabled but pg_redis.tls_cert_file is not set".to_string()
+    })?;
+    let key_path = config::tls_key_file().ok_or_else(|| {
+        "pg_redis.tls_port is enabled but pg_redis.tls_key_file is not set".to_string()
+    })?;
     let auth_mode = parse_auth_mode(&config::tls_auth_clients())?;
     let ca_path = config::tls_ca_cert_file();
 
@@ -67,6 +69,8 @@ pub fn build_tls_acceptor(
 ) -> Result<TlsAcceptor, String> {
     let certs = load_certs(cert_path)?;
     let key = load_private_key(key_path)?;
+    // The ring provider is enough here: TLS is off by default and meant for a local network.
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
 
     let builder = ServerConfig::builder_with_provider(Arc::clone(&provider))

@@ -1,6 +1,6 @@
 [package]
 name = "pg_redis_core"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2021"
 description = "High-Performance Redis Emulation Layer on PostgreSQL"
 
@@ -8,17 +8,16 @@ description = "High-Performance Redis Emulation Layer on PostgreSQL"
 crate-type = ["cdylib", "lib"]
 
 [features]
-default = ["pg15"]
-pg11 = ["pgrx/pg11", "pgrx-tests/pg11"]
-pg12 = ["pgrx/pg12", "pgrx-tests/pg12"]
-pg13 = ["pgrx/pg13", "pgrx-tests/pg13"]
-pg14 = ["pgrx/pg14", "pgrx-tests/pg14"]
+default = ["pg19"]
 pg15 = ["pgrx/pg15", "pgrx-tests/pg15"]
 pg16 = ["pgrx/pg16", "pgrx-tests/pg16"]
+pg17 = ["pgrx/pg17", "pgrx-tests/pg17"]
+pg18 = ["pgrx/pg18", "pgrx-tests/pg18"]
+pg19 = ["pgrx/pg19", "pgrx-tests/pg19"]
 pg_test = []
 
 [dependencies]
-pgrx = "=0.11.4"
+pgrx = "=0.20.1"
 redis-protocol = { version = "6.0", features = ["bytes", "resp2", "resp3"] }
 tokio = { version = "1.0", features = ["full"] }
 bytes = "1.5"
@@ -32,7 +31,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 rustls-pemfile = "2.2"
 
 [dev-dependencies]
-pgrx-tests = "=0.11.4"
+pgrx-tests = "=0.20.1"
 
 [profile.dev]
 panic = "unwind"
@@ -40,3 +39,7 @@ panic = "unwind"
 [profile.release]
 panic = "unwind"
 opt-level = 3
+
+[lints.clippy]
+too_many_arguments = "allow"
+type_complexity = "allow"
